@@ -1,0 +1,67 @@
+# Watches the original cache-tax (karanb192/cache-tax) for releases. When its
+# author tags a version newer than this copy's, a pull request brings it in, and
+# GitHub notifies the owner: that pull request is the warning. Nothing reaches
+# main, which Claude Code installs from, until the pull request is merged.
+name: Upstream releases
+
+on:
+  schedule:
+    - cron: '23 5 * * *' # every day at 05:23 UTC, 09:23 in Dubai
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: https://github.com/karanb192/cache-tax
+    steps:
+      - name: Open a pull request for the newest upstream release
+        run: |
+          set -euo pipefail
+          git clone --quiet "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" copy
+          cd copy
+          git fetch --quiet --no-tags "$UPSTREAM" '+refs/tags/v*:refs/tags/v*'
+
+          current=$(jq -r .version .claude-plugin/plugin.json)
+          latest=$(git tag --list 'v*' --sort=-version:refname | head -1)
+          latest=${latest#v}
+          if [ -z "$latest" ] || [ "$(printf '%s\n%s\n' "$current" "$latest" | sort -V | tail -1)" = "$current" ]; then
+            echo "Up to date at $current"
+            exit 0
+          fi
+
+          branch="upstream/v$latest"
+          if [ -n "$(gh pr list --head "$branch" --state all --json number --jq '.[].number')" ]; then
+            echo "The pull request for v$latest is already open, merged or closed"
+            exit 0
+          fi
+
+          IFS=. read -r cur_major cur_minor _ <<< "$current"
+          IFS=. read -r new_major new_minor _ <<< "$latest"
+          kind=patch
+          if [ "$new_major" != "$cur_major" ]; then kind=major; elif [ "$new_minor" != "$cur_minor" ]; then kind=minor; fi
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch --quiet -c "$branch"
+          git merge --quiet --no-ff --no-edit -m "cache-tax v$latest from upstream" "v$latest"
+          git push --quiet origin "$branch"
+
+          released=$(git log -1 --format=%cs "v$latest")
+          url=$(gh pr create --base main --head "$branch" \
+            --title "cache-tax v$latest from upstream ($kind)" \
+            --body "Karan Bansal tagged [v$latest]($UPSTREAM/releases/tag/v$latest) on $released, a $kind release after this copy's $current.
+
+          - What changed: [v$current...v$latest]($UPSTREAM/compare/v$current...v$latest)
+          - Merging updates every session that installs cache-tax from this copy; closing skips this version.")
+
+          # An older release's pull request is superseded by this one.
+          gh pr list --state open --json number,headRefName \
+            --jq ".[] | select(.headRefName | startswith(\"upstream/v\")) | select(.headRefName != \"$branch\") | .number" |
+            while read -r old; do gh pr close "$old" --comment "Superseded by $url"; done

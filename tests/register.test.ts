@@ -39,14 +39,14 @@ type PromptCacheFixture = { isWarm?: boolean; expiresAt?: unknown; ttl?: string;
 
 // The world beneath the mod: its store, the engine's answers, and a fork that
 // replies from a script so each test decides what the cache looked like.
-function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; themeFails?: () => boolean; envGate?: () => Promise<void>; startGate?: () => Promise<void>; surfacesGate?: () => Promise<void>; surfacesFail?: () => boolean; roster?: Array<[string, Surface]>; rosterGate?: (op: 'attach' | 'detach', clientId: string) => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
+function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; themeFails?: () => boolean; envGate?: () => Promise<void>; startGate?: () => Promise<void>; surfacesGate?: () => Promise<void>; surfacesFail?: () => boolean; roster?: Array<[string, Surface]>; rosterGate?: (op: 'attach' | 'detach', clientId: string) => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void>; keysGate?: () => Promise<void> } = {}) {
   if (opts.store) {
     const store = opts.store
     // A read takes its value first and is delivered after the gate, as a reply can arrive late.
     on('store.get', async ($, e) => { const value = store.get(e.key); await opts.storeGate?.('get', e.key); return { value } })
     on('store.set', async ($, e) => { await opts.storeGate?.('set', e.key); store.set(e.key, e.value); return { value: undefined } })
     on('store.delete', async ($, e) => { await opts.storeGate?.('delete', e.key); store.delete(e.key); return { value: undefined } })
-    on('store.keys', () => ({ value: [...store.keys()] }))
+    on('store.keys', async () => { const value = [...store.keys()]; await opts.keysGate?.(); return { value } })
   } else mock.store(on, {})
   const reads = { theme: 0, env: 0 }
   on('env.get', async ($, e) => { reads.env++; await opts.envGate?.(); return { value: e.name === 'NO_COLOR' && opts.noColor ? '1' : undefined } })
@@ -149,6 +149,7 @@ describe('warm pings across a restart', () => {
     await $.classic.SessionStart(resume)
     expect((await $.command.run(run('cache-tax', ''))).text).toContain('warm, 48m left')
     expect(w.logs).toEqual([])
+    expect(w.status.some(text => text?.includes('re-writes'))).toBe(false)
     expect((await $.prompt.submit(prompt('continue'))).drop).toBe(undefined)
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 51885, cache_creation_input_tokens: 1816 }) }))
     expect((await $.command.run(run('cache-tax', ''))).text).toContain('0 cold writes paid')
@@ -176,6 +177,7 @@ describe('warm pings across a restart', () => {
     await $.session.start(session)
     expect((await $.command.run(run('cache-tax', ''))).text).toContain('warm, 48m left')
     expect(w.logs).toEqual([])
+    expect(w.status.some(text => text?.includes('re-writes'))).toBe(false)
   })
 
   test('a delayed response timestamp still matches the same real turn', async ($, on) => {
@@ -266,7 +268,7 @@ describe('warm pings across a restart', () => {
       const w = world(on, [], { store })
       await $.session.start(session)
       await $.classic.SessionStart(resume)
-      expect(w.logs.at(-1)).toMatch(/^resuming cold/)
+      expect(w.status.at(-1)).toMatch(/^keepwarm paused · cold now, .* · the next message re-writes /)
       expect((await $.prompt.submit(prompt('continue'))).drop).toMatch(/went cold/)
     })
   }
@@ -1476,6 +1478,7 @@ describe('guard', () => {
     expect(resend.drop).toBe(undefined)
     expect(w.entered).toEqual(['hi'])
     expect(store.has('acked:S1')).toBe(false)
+    expect(w.logs).toEqual([expect.stringMatching(/^the prompt cache went cold 1h00m ago\. .* Sending it, since it was refused once\.$/)])
   })
 
   test('a refusal is stored for the next process', async ($, on) => {
@@ -1719,15 +1722,18 @@ describe('guard', () => {
     expect(card.text).toMatch(/reset by compaction/)
   })
 
-  test('a cold resume seeds the guard before any turn and returns the estimate line', async () => {
+  test('a cold resume seeds the guard before any turn and keeps the estimate to show', async () => {
     const s = freshState()
     const now = START
-    const line = seedFromResume(s, { source: 'resume', model: 'claude-fable-5-1', context_tokens: 396113, seconds_since_last_response: 3 * 3600, prompt_cache_likely_expired: true, estimated_cache_write_usd: 7.92 }, now)
-    expect(line).toMatch(/resuming cold\. The first message re-writes 396,113 tokens, about \$7\.92/)
+    seedFromResume(s, { source: 'resume', model: 'claude-fable-5-1', context_tokens: 396113, seconds_since_last_response: 3 * 3600, prompt_cache_likely_expired: true, estimated_cache_write_usd: 7.92 }, now)
+    expect(s.coldResume).toEqual({ tokens: 396113, usd: 7.92 })
     expect(s.ctx).toBe(396113)
     expect(s.lastRequestAt).toBe(now - 3 * HOUR)
-    expect(seedFromResume(freshState(), { source: 'startup' }, now)).toBe(null)
-    expect(seedFromResume(freshState(), { source: 'resume', context_tokens: 20000, prompt_cache_likely_expired: true }, now)).toBe(null)
+    for (const fields of [{ source: 'startup' }, { source: 'resume', context_tokens: 20000, prompt_cache_likely_expired: true }] as const) {
+      const other = freshState()
+      seedFromResume(other, fields, now)
+      expect(other.coldResume).toBe(null)
+    }
   })
 
   test('warns once when the hook form is installed beside it', async ($, on) => {
@@ -2140,8 +2146,10 @@ describe('store per session', () => {
 
 describe('prices', () => {
   for (const [model, cold, warmTurn, pings] of [
+    ['claude-opus-5-6', '1.60', '0.04', 40],
     ['claude-opus-5-5', '1.60', '0.04', 40],
     ['claude-opus-5', '2.00', '0.10', 20],
+    ['claude-sonnet-5-6', '0.80', '0.02', 40],
     ['claude-sonnet-5-5', '0.80', '0.02', 40],
     ['claude-haiku-5-5', '0.20', '0.01', 20],
     ['claude-fable-5-2', '3.20', '0.04', 80],
@@ -2177,7 +2185,7 @@ describe('prices', () => {
     })
   }
 
-  for (const model of ['claude-fable-5-3', 'claude-opus-5-6', 'claude-opus-4-9', 'claude-sonnet-6', 'claude-sonnet-4-7', 'claude-haiku-6',
+  for (const model of ['claude-fable-5-3', 'claude-opus-5-7', 'claude-opus-4-9', 'claude-sonnet-6', 'claude-sonnet-4-7', 'claude-haiku-6',
     'claude-haiku-5-5-extra', 'claude-opus-5-5-extra', 'not-claude-opus-5-5', 'claude-3-haiku-20240307', 'anthropic.claude-opus-5-5-v1-extra']) {
     test(`${model}, a version the table does not list, borrows no other row`, async ($, on) => {
       mock.clock(on, { now: START })
@@ -4187,10 +4195,10 @@ describe('a managed plugin above the user tier', () => {
     const w = world(on, [], { live: { tokens: 200000 } })
     await $.session.start(session)
     await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 7200, context_tokens: 200000, prompt_cache_likely_expired: true })
-    expect(w.logs.length).toBe(1)
-    expect(w.logs[0]).toMatch(/^resuming cold/)
+    expect(w.logs).toEqual([])
+    expect(w.status.at(-1)).toMatch(/^the next message re-writes 200k tokens/)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 1h00m ago/)
-    expect(w.logs.length).toBe(1)
+    expect(w.logs).toEqual([])
   })
 
   test('an in-process resume moves the guard to the new transcript and keeps the window', { plugins: [managed] }, async ($, on) => {
@@ -4336,10 +4344,11 @@ describe('a managed plugin above the user tier', () => {
     await clock.advance(3 * HOUR)
     sid = 'S2'
     await $.classic.SessionStart({ session_id: 'S2', source: 'resume', seconds_since_last_response: 7200, context_tokens: 200000, prompt_cache_likely_expired: true })
-    expect(w.logs.at(-1)).toMatch(/^resuming cold/)
+    expect(w.status.at(-1)).toMatch(/^the next message re-writes 200k tokens/)
     await end($, 'S1', 'resume')
+    expect(w.status.at(-1)).toMatch(/^the next message re-writes 200k tokens/)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 1h00m ago/)
-    expect(w.logs.length).toBe(1)
+    expect(w.logs).toEqual([])
   })
 
   test('a window carried through a resume moves to the new id, so off and the old session find the right keys', { plugins: [managed] }, async ($, on) => {
@@ -4390,10 +4399,10 @@ describe('a managed plugin above the user tier', () => {
     await resuming
     held.release()
     await ending
-    expect(w.logs.length).toBe(1)
-    expect(w.logs[0]).toMatch(/^resuming cold/)
+    expect(w.logs).toEqual([])
+    expect(w.status.at(-1)).toMatch(/^the next message re-writes 200k tokens/)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 1h00m ago/)
-    expect(w.logs.length).toBe(1)
+    expect(w.logs).toEqual([])
   })
 
   test('an end cut short in its store cleanup has already dropped the old timer and id', { plugins: [managed] }, async ($, on) => {
@@ -4540,6 +4549,34 @@ describe('always with a window of its own', () => {
     sid = 'S2'
     await $.classic.SessionStart({ source: 'clear' })
     expect(store.get('deadline:S2')).toBe(START + 24 * HOUR)
+  })
+
+  for (const [left, kept] of [[30, 30], [6, 24]] as const) {
+    test(`a restart ${left > 24 ? 'keeps' : 'stretches'} a window with ${left}h left`, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = always24h().set('deadline:S1', START + left * HOUR)
+      world(on, [], { store })
+      await $.session.start(session)
+      expect(store.get('deadline:S1')).toBe(START + kept * HOUR)
+    })
+  }
+
+  test('a longer window is carried through an in-process resume, and ends with a /clear', async ($, on) => {
+    mock.clock(on, { now: START })
+    let sid = 'S1'
+    const store = always24h()
+    world(on, [], { store, sid: () => sid })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('keepwarm', '30h'))
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+    expect(store.get('deadline:S2')).toBe(START + 30 * HOUR)
+    await $.session.end({ reason: 'clear', sessionId: 'S2', resume: { id: 'S2' } })
+    sid = 'S3'
+    await $.classic.SessionStart({ source: 'clear', session_id: 'S3' })
+    expect(store.get('deadline:S3')).toBe(START + 24 * HOUR)
   })
 
   test('bare /keepwarm always goes back to six hours', async ($, on) => {
@@ -8395,7 +8432,8 @@ describe('the Prices option', () => {
     const w = world(on, [], big)
     await $.session.start(session)
     await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 7200, context_tokens: 200000, prompt_cache_likely_expired: true, estimated_cache_write_usd: 4 })
-    expect(w.logs).toEqual(['resuming cold. The first message re-writes 200,000 tokens, about $2.50. /clear and paste a summary if you only need the conclusions.'])
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $2.50 · /clear starts without them')
+    expect(w.logs).toEqual([])
   })
 
   test('a row stands at every prompt length: the built-in long-prompt tier is not mixed in', own('{"haiku-5-5": [0.02, 0.4, 1]}'), async ($, on) => {
@@ -9254,5 +9292,501 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
     expect(w.entered).toEqual(['hi'])
     expect(asked.length).toBe(3)
+  })
+})
+
+describe('a cold session opened again', () => {
+  const cold = { session_id: 'S1', source: 'resume' as const, model: 'claude-fable-5-1', seconds_since_last_response: 7200, context_tokens: 200000, prompt_cache_likely_expired: true, estimated_cache_write_usd: 4 }
+  const NOTICE = 'the next message re-writes 200k tokens, about $4.00 · /clear starts without them'
+  const settle = () => new Promise<void>(r => { (globalThis as unknown as { setTimeout(fn: () => void, ms: number): unknown }).setTimeout(r, 20) })
+  const request = async ($: Engine, agentId?: string) => {
+    for await (const c of $.turn.step({ turnId: 'first', index: 0, model: 'claude-fable-5-1', messageCount: 3, agentId })) void c
+  }
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    test(`${surface}: the price is in the row, with keepwarm off, and never in the transcript`, async ($, on) => {
+      mock.clock(on, { now: START + 3 * HOUR })
+      const w = world(on, [], { live: { tokens: 200000 } })
+      await $.session.start({ ...session, surface })
+      await $.classic.SessionStart(cold)
+      const ui = await $.ui.mount({ plugin: 'cache-tax', surface, component: 'AbovePrompt', props: bandProps })
+      expect((await ui.find({ type: 'Text', text: 'cache-tax' }))?.text).toBe(` cache-tax · cold · ${NOTICE}`)
+      expect(w.logs).toEqual([])
+      expect(w.status.at(-1)).toBe(undefined)
+    })
+  }
+
+  test('the resume event ahead of the session start leaves the price in the row', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 200000 } })
+    await $.classic.SessionStart(cold)
+    await $.session.start({ ...session, surface: 'terminal' })
+    const ui = await $.ui.mount({ plugin: 'cache-tax', surface: 'terminal', component: 'AbovePrompt', props: bandProps })
+    expect((await ui.find({ type: 'Text', text: 'cache-tax' }))?.text).toBe(` cache-tax · cold · ${NOTICE}`)
+    expect(w.logs).toEqual([])
+  })
+
+  test('a desktop app that attaches after the resume takes the price from the status entry into its row', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 200000 } })
+    await $.session.start({ ...session, isInteractive: false })
+    await $.classic.SessionStart(cold)
+    expect(w.status.at(-1)).toBe(NOTICE)
+    await $.session.attach({ surface: 'desktop', clientId: 'desktop:default' })
+    expect(w.status.at(-1)).toBe(undefined)
+    const ui = await $.ui.mount({ plugin: 'cache-tax', surface: 'desktop', component: 'AbovePrompt', props: bandProps })
+    expect((await ui.find({ type: 'Text', text: 'cache-tax' }))?.text).toBe(` cache-tax · cold · ${NOTICE}`)
+  })
+
+  test('Display status names the mod and the state beside the price', { options: { display: 'status' } }, async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 200000 } })
+    await $.session.start({ ...session, surface: 'terminal' })
+    await $.classic.SessionStart(cold)
+    expect(w.status.at(-1)).toBe(`cache-tax · cold · ${NOTICE}`)
+  })
+
+  test('it stays through commands, a refused message and a subagent, and goes when a main request starts', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 200000 } })
+    await $.session.start(session)
+    await $.classic.SessionStart(cold)
+    await $.command.run(run('cache-tax', ''))
+    await $.command.run(run('keepwarm', 'status'))
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold/)
+    await request($, 'worker')
+    expect(w.status.at(-1)).toBe(NOTICE)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+    expect(w.status.at(-1)).toBe(NOTICE)
+    await request($)
+    expect(w.status.at(-1)).toBe(undefined)
+  })
+
+  test('guard warn has the price on screen before the send', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { store: new Map<string, unknown>([['guard', 'warn']]), live: { tokens: 200000 } })
+    await $.session.start(session)
+    await $.classic.SessionStart(cold)
+    expect(w.status.at(-1)).toBe(NOTICE)
+    expect(w.logs).toEqual([])
+    await $.prompt.submit(prompt('hi'))
+    expect(w.logs.length).toBe(1)
+  })
+
+  test('with a window open the row carries one price, the one the resume named', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { store: new Map<string, unknown>([['deadline:S1', START + 5 * HOUR]]), live: { tokens: 200000 } })
+    await $.session.start(session)
+    await $.classic.SessionStart({ ...cold, estimated_cache_write_usd: 1.23 })
+    expect(w.status.at(-1)).toBe('keepwarm paused · cold now, no pings until the next turn · window ends in 2h00m · the next message re-writes 200k tokens, about $1.23 · /clear starts without them')
+  })
+
+  for (const [name, change] of [
+    ['a /clear', async ($: Engine, move: (id: string) => void) => {
+      await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      move('S2')
+      await $.classic.SessionStart({ session_id: 'S2', source: 'clear' })
+    }],
+    ['a move to a warm conversation', async ($: Engine, move: (id: string) => void) => {
+      await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+      move('S2')
+      await $.classic.SessionStart({ ...cold, session_id: 'S2', seconds_since_last_response: 60, prompt_cache_likely_expired: false })
+    }],
+    ['a compaction', async ($: Engine) => {
+      await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    }],
+  ] as const) {
+    test(`${name} takes it off`, async ($, on) => {
+      mock.clock(on, { now: START + 3 * HOUR })
+      let sid = 'S1'
+      const w = world(on, [], { sid: () => sid, live: { tokens: 200000 } })
+      await $.session.start(session)
+      await $.classic.SessionStart(cold)
+      expect(w.status.at(-1)).toBe(NOTICE)
+      await change($, id => { sid = id })
+      expect(w.status.at(-1)).toBe(undefined)
+    })
+  }
+
+  test('a turn that raised no step takes it off as it ends', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 200000 } })
+    await $.session.start(session)
+    await $.classic.SessionStart(cold)
+    await $.turn.complete(turn())
+    expect(w.status.filter(Boolean)).toEqual([NOTICE])
+    expect(w.status.at(-1)).toBe(undefined)
+  })
+
+  test('an ended conversation takes its price along at once, with a slow store and nothing heard of the next', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const entered = latch(), release = latch()
+    const w = world(on, [], { store: new Map<string, unknown>(), live: { tokens: 200000 }, storeGate: async op => {
+      if (op === 'delete') { entered.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    await $.classic.SessionStart(cold)
+    expect(w.status.at(-1)).toBe(NOTICE)
+    const ending = $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    await entered.wait
+    await settle()
+    expect(w.status.at(-1)).toBe(undefined)
+    release.open()
+    await ending
+  })
+
+  test('a /keepwarm off while the saved ping is read leaves the price on screen', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const entered = latch(), release = latch()
+    const store = new Map<string, unknown>([['warm:S1', { at: START }], ['deadline:S1', START + 5 * HOUR]])
+    const w = world(on, [], { store, live: { tokens: 200000 }, storeGate: async (op, key) => {
+      if (op === 'get' && key === 'warm:S1') { entered.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const resuming = $.classic.SessionStart(cold)
+    await entered.wait
+    await $.command.run(run('keepwarm', 'off'))
+    release.open()
+    await resuming
+    expect(w.status.at(-1)).toBe(NOTICE)
+  })
+
+  const switched = (to_model: string, estimated_cache_write_usd: number, session_id = 'S1') => ({
+    session_id, from_model: 'claude-fable-5-1', to_model, requested_model: to_model, source: 'command' as const, context_tokens: 200000,
+    prompt_cache_warm: false, cache_ttl: '5m' as const, estimated_cache_write_usd, pricing: 'catalog' as const,
+  })
+
+  test('a model switch brings the price the guard then asks about, and n/a for a model with no row', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    let model = 'claude-fable-5-1'
+    on('classic.PostModelSwitch', () => ({}))
+    const w = world(on, [], { model: () => model, live: { tokens: 200000 } })
+    await $.session.start(session)
+    await $.classic.PostModelSwitch(switched('claude-sonnet-5-6', 0.8))
+    expect(w.status.filter(Boolean)).toEqual([])
+    await $.classic.SessionStart(cold)
+    model = 'claude-opus-9'
+    await $.classic.PostModelSwitch(switched(model, 2))
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, price n/a · /clear starts without them')
+    await $.classic.PostModelSwitch(switched('claude-haiku-5-5', 0.1, 'S9'))
+    expect(w.status.at(-1)).toContain('price n/a')
+    model = 'claude-sonnet-5-6'
+    // Claude Code's figure is for five minutes here; the clock in force, and so the question, says an hour.
+    await $.classic.PostModelSwitch(switched(model, 0.5))
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $0.80 · /clear starts without them')
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/= \$0\.80/)
+  })
+
+  test('a switch to a model the Prices option sets is quoted at that row', { options: { prices: '{"sonnet-5-6": [0.1, 2, 10]}' } }, async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    on('classic.PostModelSwitch', () => ({}))
+    const w = world(on, [], { live: { tokens: 200000 } })
+    await $.session.start(session)
+    await $.classic.SessionStart(cold)
+    await $.classic.PostModelSwitch(switched('claude-sonnet-5-6', 0.8))
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $0.40 · /clear starts without them')
+  })
+
+  test('a model switch while the saved ping is read cannot let the send pass as warm', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    on('classic.PostModelSwitch', () => ({}))
+    const entered = latch(), release = latch()
+    let model = 'claude-fable-5-1', gated = false
+    const receipt = { at: START + 50 * MIN, responseAt: START, model, build: '1.2.3@test' }
+    const w = world(on, [], { version: { version: '1.2.3', builtAt: 'test' }, model: () => model, live: { tokens: 200000 },
+      store: new Map<string, unknown>([['warm:S1', receipt], ['deadline:S1', START + 5 * HOUR]]),
+      storeGate: async (op, key) => { if (gated && op === 'get' && key === 'deadline:S1') { entered.open(); await release.wait } } })
+    await $.session.start(session)
+    gated = true
+    const resuming = $.classic.SessionStart({ ...cold, seconds_since_last_response: 62 * 60 })
+    await entered.wait
+    // The old model's name is back by now; only the deadline is still being read.
+    await settle()
+    model = 'claude-sonnet-5-6'
+    await $.classic.PostModelSwitch(switched(model, 0.8))
+    release.open()
+    await resuming
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('the tokens and the price stay a pair when the session start reads another count', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 100000 } })
+    await $.classic.SessionStart(cold)
+    await $.session.start(session)
+    expect(w.status.at(-1)).toBe(NOTICE)
+  })
+
+  test('ending a conversation with a window open leaves no display timer running', async ($, on) => {
+    const clock = mock.clock(on, { now: START + 3 * HOUR })
+    const entered = latch(), release = latch()
+    let gated = false
+    const w = world(on, [], { store: new Map<string, unknown>([['deadline:S1', START + 5 * HOUR]]), live: { tokens: 200000 }, storeGate: async op => {
+      if (gated && op === 'delete') { entered.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    await $.classic.SessionStart(cold)
+    gated = true
+    const ending = $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    await entered.wait
+    await settle()
+    expect(w.status.at(-1)).not.toContain('re-writes')
+    const painted = w.status.length
+    await clock.advance(5 * MIN)
+    expect(w.status.length).toBe(painted)
+    release.open()
+    await ending
+  })
+
+  test('a compaction while a resend clears its stored refusal prints no price for it', async ($, on) => {
+    mock.clock(on, { now: 10 * HOUR })
+    const entered = latch(), release = latch()
+    const w = world(on, [], { store: new Map<string, unknown>([['acked:S1', 8 * HOUR]]), live: { tokens: 200000 }, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'acked:S1') { entered.open(); await release.wait }
+    } })
+    await $.session.start({ ...session, isInteractive: false })
+    await $.classic.SessionStart(cold)
+    const send = $.prompt.submit(prompt('hi'))
+    await entered.wait
+    await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    release.open()
+    expect((await send).drop).toBe(undefined)
+    expect(w.logs).toEqual([])
+  })
+
+  test('nothing is shown for a small context, a warm resume or a fresh start', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 20000 } })
+    await $.session.start(session)
+    for (const fields of [{ ...cold, context_tokens: 20000 }, { ...cold, prompt_cache_likely_expired: false }, { session_id: 'S1', source: 'startup' as const }]) {
+      await $.classic.SessionStart(fields)
+      expect(w.status.filter(Boolean)).toEqual([])
+    }
+    expect(w.logs).toEqual([])
+  })
+})
+
+describe('/cache-tax prune', () => {
+  const NOW = 1000 * HOUR
+  const WEEK = 168 * HOUR
+  const stale = NOW - WEEK - 1
+  const open = NOW + 90 * MIN
+  const receipt = { at: 1 }
+  const prune = run('cache-tax', 'prune')
+
+  test('removes the keys of windows that ended more than 168 hours ago, and nothing else', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const kept: Array<[string, unknown]> = [
+      ['acked:old', 123],
+      ['deadline:edge', NOW - WEEK], ['warm:edge', receipt],
+      ['deadline:recent', NOW - HOUR], ['every:recent', 5 * MIN],
+      ['deadline:open', open], ['warm:open', receipt],
+      ['deadline:odd', 'soon'], ['warm:orphan', receipt], ['every:orphan', 5 * MIN],
+      ['guard', 'warn'],
+    ]
+    const store = new Map<string, unknown>([
+      ['deadline:old', stale], ['every:old', 5 * MIN], ['warm:old', receipt],
+      ['deadline:older', 1], ...kept,
+    ])
+    world(on, [], { store })
+    await $.session.start(session)
+    expect((await $.command.run(prune)).text).toBe('removed 2 windows that ended more than 168 hours ago (keys deleted: 2 deadline, 1 ping period, 1 warm ping)')
+    expect([...store]).toEqual(kept)
+  })
+
+  test('a window renewed while the prune runs keeps all of its keys', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const held = latch(), release = latch()
+    const store = new Map<string, unknown>([['deadline:a', stale], ['deadline:b', stale], ['warm:b', receipt], ['every:b', MIN]])
+    world(on, [], { store, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'deadline:a') { held.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const pruning = $.command.run(prune)
+    await held.wait
+    const renewed: Array<[string, unknown]> = [['deadline:b', open], ['warm:b', { at: NOW }], ['every:b', 5 * MIN]]
+    for (const [key, value] of renewed) store.set(key, value)
+    release.open()
+    expect((await pruning).text).toContain('removed 1 window that')
+    expect([...store]).toEqual(renewed)
+  })
+
+  test('a window written again after its deadline was deleted keeps the keys beside it', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    // The renewal lands as the delete does, so the next thing the prune reads is the new window.
+    class Renewing extends Map<string, unknown> {
+      override delete(key: string) {
+        const had = super.delete(key)
+        if (key === 'deadline:a') this.set(key, open)
+        return had
+      }
+    }
+    const store = new Renewing([['deadline:a', stale], ['every:a', 5 * MIN], ['warm:a', receipt]])
+    world(on, [], { store })
+    await $.session.start(session)
+    await $.command.run(prune)
+    expect(store.get('deadline:a')).toBe(open)
+    expect(store.get('every:a')).toBe(5 * MIN)
+    expect(store.get('warm:a')).toEqual(receipt)
+  })
+
+  test('a conversation resumed into while the prune reads its deadline is left alone', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const held = latch(), release = latch()
+    let sid = 'S1'
+    const store = new Map<string, unknown>([['deadline:S2', stale], ['warm:S2', receipt]])
+    world(on, [], { store, sid: () => sid, storeGate: async (op, key) => {
+      if (op === 'get' && key === 'deadline:S2') { held.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const pruning = $.command.run(prune)
+    await held.wait
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+    release.open()
+    expect((await pruning).text).toBe('no keys were removed for windows that ended more than 168 hours ago')
+    expect([...store]).toEqual([['deadline:S2', stale], ['warm:S2', receipt]])
+  })
+
+  for (const kind of ['deadline', 'every', 'warm'] as const) {
+    test(`/keepwarm does not wait on the prune's delete of the ${kind} key`, async ($, on) => {
+      mock.clock(on, { now: NOW })
+      const held = latch(), release = latch()
+      let sid = 'S1', first = true
+      const store = new Map<string, unknown>([['deadline:S2', stale], ['every:S2', 5 * MIN], ['warm:S2', receipt]])
+      world(on, [], { store, sid: () => sid, storeGate: async (op, key) => {
+        if (first && op === 'delete' && key === `${kind}:S2`) { first = false; held.open(); await release.wait }
+      } })
+      await $.session.start(session)
+      const pruning = $.command.run(prune)
+      await held.wait
+      await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+      sid = 'S2'
+      await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+      // Queued behind the prune's delete of the same key, this would never come back.
+      expect((await $.command.run(run('keepwarm', 'off'))).text).toBe('keepwarm is off')
+      release.open()
+      await pruning
+    })
+  }
+
+  test('a window written while its ping period is being deleted keeps its warm-ping record', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const held = latch(), release = latch()
+    const store = new Map<string, unknown>([['deadline:a', stale], ['every:a', 5 * MIN], ['warm:a', receipt]])
+    world(on, [], { store, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'every:a') { held.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const pruning = $.command.run(prune)
+    await held.wait
+    store.set('deadline:a', open)
+    store.set('warm:a', { at: NOW })
+    release.open()
+    await pruning
+    expect([...store.keys()].sort()).toEqual(['deadline:a', 'warm:a'])
+    expect(store.get('warm:a')).toEqual({ at: NOW })
+  })
+
+  test('a window the current session is still writing keeps its ping period', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const held = latch(), release = latch(), writing = latch(), written = latch()
+    let sid = 'S1'
+    const store = new Map<string, unknown>([['deadline:S2', stale], ['every:S2', 5 * MIN]])
+    world(on, [], { store, sid: () => sid, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'deadline:S2') { held.open(); await release.wait }
+      if (op === 'set' && key === 'deadline:S2') { writing.open(); await written.wait }
+    } })
+    await $.session.start(session)
+    const pruning = $.command.run(prune)
+    await held.wait
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+    // The period lands first, so the prune finds no deadline yet beside a period that is new.
+    const arming = $.command.run(run('keepwarm', '2h every 2m'))
+    await writing.wait
+    release.open()
+    await pruning
+    written.open()
+    await arming
+    expect(store.get('every:S2')).toBe(2 * MIN)
+    expect(store.get('deadline:S2')).toBe(NOW + 2 * HOUR)
+  })
+
+  test('a conversation still being ended is left alone', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const held = latch(), release = latch()
+    let sid = 'S1'
+    const store = new Map<string, unknown>([['deadline:S2', stale]])
+    world(on, [], { store, sid: () => sid, storeGate: async (op, key) => {
+      if (op === 'get' && key === 'deadline:S2') { held.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const pruning = $.command.run(prune)
+    await held.wait
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+    await $.session.end({ reason: 'resume', sessionId: 'S2', resume: { id: 'S2' } })
+    // Another process arms it again while the prune still holds the old answer.
+    store.set('deadline:S2', open)
+    release.open()
+    await pruning
+    expect(store.get('deadline:S2')).toBe(open)
+  })
+
+  test('a conversation left with a write still out keeps what that write belongs to', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const writing = latch(), written = latch()
+    let sid = 'S1'
+    const store = new Map<string, unknown>([['deadline:S2', stale]])
+    world(on, [], { store, sid: () => sid, storeGate: async (op, key) => {
+      if (op === 'set' && key === 'deadline:S2') { writing.open(); await written.wait }
+    } })
+    await $.session.start(session)
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+    store.set('deadline:S2', stale)
+    const arming = $.command.run(run('keepwarm', '2h every 2m'))
+    await writing.wait
+    sid = 'S3'
+    await $.session.start(session)
+    expect((await $.command.run(prune)).text).toBe('no keys were removed for windows that ended more than 168 hours ago')
+    written.open()
+    await arming
+    expect(store.get('every:S2')).toBe(2 * MIN)
+  })
+
+  test('a failed delete keeps that window\'s other keys and goes on to the next', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const store = new Map<string, unknown>([['deadline:a', stale], ['warm:a', receipt], ['deadline:b', stale], ['warm:b', receipt]])
+    world(on, [], { store, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'deadline:a') throw new Error('store unavailable')
+    } })
+    await $.session.start(session)
+    expect((await $.command.run(prune)).text).toBe('removed 1 window that ended more than 168 hours ago (keys deleted: 1 deadline, 0 ping period, 1 warm ping). The store failed on 1 window, so some old keys may be left')
+    expect([...store.keys()]).toEqual(['deadline:a', 'warm:a'])
+  })
+
+  test('removes nothing when the store cannot be listed', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const store = new Map<string, unknown>([['deadline:a', stale]])
+    world(on, [], { store, keysGate: async () => { throw new Error('store unavailable') } })
+    await $.session.start(session)
+    expect((await $.command.run(prune)).text).toBe('prune could not list the stored keys, so nothing was removed')
+    expect(store.has('deadline:a')).toBe(true)
+  })
+
+  test('removes nothing when given another word', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const store = new Map<string, unknown>([['deadline:a', stale]])
+    world(on, [], { store })
+    await $.session.start(session)
+    expect((await $.command.run(run('cache-tax', 'prune all'))).text).toBe('/cache-tax prune takes no other words; nothing was removed')
+    expect(store.has('deadline:a')).toBe(true)
   })
 })

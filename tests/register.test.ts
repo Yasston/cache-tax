@@ -3,7 +3,7 @@ import type { Engine, Plugin, TestBody } from 'claude-code/testing'
 import type { CommandRunInput, ConfigSetInput, ModelForkResult, On, PromptSubmitInput, RenderPropsOf, SessionRateLimit, SessionStartInput, TurnCompleteInput, TurnUsage } from 'claude-code'
 
 import { statusIcons } from '../hooks/status-icons'
-import { autoWarmFrom, fmtDuration, freshState, parseDuration, pingFloorFrom, pricesFrom, readSurfaces, resetForClear, seedFromResume } from '../hooks/register'
+import { autoWarmFrom, clockTimeAt, fmtClockTime, fmtDuration, freshState, parseClockTime, parseDuration, pingFloorFrom, pricesFrom, readSurfaces, resetForClear, rowWhenOffFrom, seedFromResume } from '../hooks/register'
 
 tier('user')
 
@@ -39,14 +39,14 @@ type PromptCacheFixture = { isWarm?: boolean; expiresAt?: unknown; ttl?: string;
 
 // The world beneath the mod: its store, the engine's answers, and a fork that
 // replies from a script so each test decides what the cache looked like.
-function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; themeFails?: () => boolean; envGate?: () => Promise<void>; startGate?: () => Promise<void>; surfacesGate?: () => Promise<void>; surfacesFail?: () => boolean; roster?: Array<[string, Surface]>; rosterGate?: (op: 'attach' | 'detach', clientId: string) => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void> } = {}) {
+function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, unknown>; commands?: string[]; live?: { tokens?: number }; startedAt?: () => number; sid?: string | (() => string); model?: string | (() => string); version?: { version: string; builtAt?: string }; modelGate?: () => Promise<void>; usageGate?: () => Promise<void>; stepGate?: () => Promise<void>; compactGate?: () => Promise<void>; compactSkip?: string; bandText?: string; theme?: { value: string }; noColor?: boolean; denyTheme?: boolean; writtenTheme?: string; themeGate?: () => Promise<void>; themeFails?: () => boolean; envGate?: () => Promise<void>; startGate?: () => Promise<void>; surfacesGate?: () => Promise<void>; surfacesFail?: () => boolean; roster?: Array<[string, Surface]>; rosterGate?: (op: 'attach' | 'detach', clientId: string) => Promise<void>; gate?: () => Promise<void>; steps?: TurnUsage[]; rateLimits?: SessionRateLimit[] | (() => SessionRateLimit[]); promptCache?: PromptCacheFixture | (() => PromptCacheFixture | undefined); storeGate?: (op: 'get' | 'set' | 'delete', key: string) => Promise<void>; keysGate?: () => Promise<void> } = {}) {
   if (opts.store) {
     const store = opts.store
     // A read takes its value first and is delivered after the gate, as a reply can arrive late.
     on('store.get', async ($, e) => { const value = store.get(e.key); await opts.storeGate?.('get', e.key); return { value } })
     on('store.set', async ($, e) => { await opts.storeGate?.('set', e.key); store.set(e.key, e.value); return { value: undefined } })
     on('store.delete', async ($, e) => { await opts.storeGate?.('delete', e.key); store.delete(e.key); return { value: undefined } })
-    on('store.keys', () => ({ value: [...store.keys()] }))
+    on('store.keys', async () => { const value = [...store.keys()]; await opts.keysGate?.(); return { value } })
   } else mock.store(on, {})
   const reads = { theme: 0, env: 0 }
   on('env.get', async ($, e) => { reads.env++; await opts.envGate?.(); return { value: e.name === 'NO_COLOR' && opts.noColor ? '1' : undefined } })
@@ -67,6 +67,7 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
   // A read takes the roster first and is delivered, or fails, after the gate.
   // How often each was asked of the engine beneath the mod.
   const calls = { surfaces: 0, attach: 0, detach: 0 }
+  const drawn = { renders: 0 }
   on('session.surfaces', async () => {
     calls.surfaces++
     const value = [...new Set(roster.values())]
@@ -108,7 +109,7 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
   on('classic.SessionStart', () => ({}))
   on('ui.log', ($, e) => { logs.push(e.text); return { value: undefined } })
   on('ui.status', ($, e) => { status.push(e.text); return { value: undefined } })
-  on('ui.render', ($, e) => $.ui.resolve(e).Text({ children: [opts.bandText ?? ''] }))
+  on('ui.render', ($, e) => { drawn.renders++; return $.ui.resolve(e).Text({ children: [opts.bandText ?? ''] }) })
   on('model.fork', async () => {
     forks.push(forks.length)
     if (opts.gate) await opts.gate()
@@ -119,7 +120,7 @@ function world(on: On, forkAnswers: ForkAnswer[], opts: { store?: Map<string, un
     const value: ModelForkResult = { isAnswered: true, text: 'warm', usage: { input_tokens: a.input ?? 2, output_tokens: a.out ?? 1, cache_read_input_tokens: a.read, cache_creation_input_tokens: a.write } }
     return { value }
   })
-  return { forks, status, logs, entered, reads, registered, calls }
+  return { forks, status, logs, entered, reads, registered, calls, drawn }
 }
 
 const warm: ForkAnswer = { read: 200000, write: 0 }
@@ -149,6 +150,7 @@ describe('warm pings across a restart', () => {
     await $.classic.SessionStart(resume)
     expect((await $.command.run(run('cache-tax', ''))).text).toContain('warm, 48m left')
     expect(w.logs).toEqual([])
+    expect(w.status.some(text => text?.includes('re-writes'))).toBe(false)
     expect((await $.prompt.submit(prompt('continue'))).drop).toBe(undefined)
     await $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 51885, cache_creation_input_tokens: 1816 }) }))
     expect((await $.command.run(run('cache-tax', ''))).text).toContain('0 cold writes paid')
@@ -176,6 +178,7 @@ describe('warm pings across a restart', () => {
     await $.session.start(session)
     expect((await $.command.run(run('cache-tax', ''))).text).toContain('warm, 48m left')
     expect(w.logs).toEqual([])
+    expect(w.status.some(text => text?.includes('re-writes'))).toBe(false)
   })
 
   test('a delayed response timestamp still matches the same real turn', async ($, on) => {
@@ -266,7 +269,7 @@ describe('warm pings across a restart', () => {
       const w = world(on, [], { store })
       await $.session.start(session)
       await $.classic.SessionStart(resume)
-      expect(w.logs.at(-1)).toMatch(/^resuming cold/)
+      expect(w.status.at(-1)).toMatch(/^keepwarm paused · cold now, .* · the next message re-writes /)
       expect((await $.prompt.submit(prompt('continue'))).drop).toMatch(/went cold/)
     })
   }
@@ -277,6 +280,9 @@ function latch() {
   const wait = new Promise<void>(resolve => { open = resolve })
   return { wait, open }
 }
+
+const SUPERSEDED = 'keepwarm was superseded by a newer command or conversation'
+const RAN_OUT = 'keepwarm is off: a window ran out while this command ran, so none is open'
 
 describe('overlapping keepwarm settings', () => {
   test('a turn finishing while off is being saved cannot re-enable always', async ($, on) => {
@@ -324,13 +330,255 @@ describe('overlapping keepwarm settings', () => {
         : $.command.run(run('keepwarm', scenario === 'off then arm' ? '2h every 3m' : 'off'))
       await competing.wait
       release.open()
-      await Promise.all([first, second])
+      const [overtaken, newer] = await Promise.all([first, second])
+      // The command that was overtaken says so, and no longer that it is on or off.
+      expect(overtaken.text).toBe(SUPERSEDED)
       if (scenario === 'off then arm') {
         expect(store.get('deadline:S1')).toBe(START + 2 * HOUR)
         expect(store.get('every:S1')).toBe(3 * MIN)
+        expect((newer as { text: string }).text).toMatch(/^keepwarm on for 2h00m, a ping 3m after each idle stretch/)
       } else expect([...store.keys()]).toEqual([])
+      if (scenario === 'always then off') expect((newer as { text: string }).text).toBe('keepwarm is off, and always is off for every session from its next turn')
     })
   }
+
+  // A clock whose nth read from now can be held open, to stop a command partway through. A held read answers with the
+  // time it is released at.
+  const heldClock = (on: On) => {
+    const clock = { now: START }
+    let countdown = 0
+    let current: { reached: () => void; gate: Promise<void> } | null = null
+    on('clock.now', async () => {
+      if (current && --countdown === 0) {
+        const held = current
+        current = null
+        held.reached()
+        await held.gate
+      }
+      return { value: clock.now }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const holdAt = (n: number) => {
+      const reached = latch(), gate = latch()
+      countdown = n
+      current = { reached: reached.open, gate: gate.wait }
+      return { held: reached.wait, release: gate.open }
+    }
+    return { holdAt, clock }
+  }
+
+  for (const args of ['2h', '']) {
+    // Read 2 is taken as the window opens, read 3 as its timer is set.
+    for (const read of [2, 3]) {
+      test(`an off during clock read ${read} of /keepwarm ${args || 'on its own'} leaves it off, and the first command says it was overtaken`, async ($, on) => {
+        const { holdAt } = heldClock(on)
+        const store = new Map<string, unknown>()
+        let deletes = 0
+        world(on, [], { store, storeGate: async op => { if (op === 'delete') deletes++ } })
+        await $.session.start(session)
+        const hold = holdAt(read)
+        const first = $.command.run(run('keepwarm', args))
+        await hold.held
+        expect((await $.command.run(run('keepwarm', 'off'))).text).toBe('keepwarm is off')
+        // The off cleared the window. The command it overtook does not clear it a second time.
+        const cleared = deletes
+        hold.release()
+        expect((await first).text).toBe(SUPERSEDED)
+        expect(deletes).toBe(cleared)
+        expect([...store.keys()]).toEqual([])
+        expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+      })
+    }
+  }
+
+  for (const olderFirst of [true, false]) {
+    test(`a window opened after an off survives the command the off overtook, whichever finishes ${olderFirst ? 'first' : 'last'}`, async ($, on) => {
+      const { holdAt } = heldClock(on)
+      const store = new Map<string, unknown>()
+      world(on, [], { store })
+      await $.session.start(session)
+      const older = holdAt(3)
+      const first = $.command.run(run('keepwarm', '2h'))
+      await older.held
+      expect((await $.command.run(run('keepwarm', 'off'))).text).toBe('keepwarm is off')
+      const newer = holdAt(2)
+      const second = $.command.run(run('keepwarm', '1h'))
+      await newer.held
+      if (olderFirst) {
+        older.release()
+        await first
+        newer.release()
+      } else {
+        newer.release()
+        await second
+        older.release()
+      }
+      expect((await first).text).toBe(SUPERSEDED)
+      expect((await second).text).toMatch(/^keepwarm on for 1h00m/)
+      expect(store.get('deadline:S1')).toBe(START + HOUR)
+      expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 1h00m left/)
+    })
+  }
+
+  test('a /keepwarm cancelled by the old window running out says no window is open', async ($, on) => {
+    let now = START
+    let hold: { reached: () => void; gate: Promise<void> } | null = null
+    let reads = 0
+    on('clock.now', async () => {
+      const value = now
+      // Read 2 of the command is taken as its window opens.
+      if (hold && ++reads === 2) {
+        const held = hold
+        hold = null
+        held.reached()
+        await held.gate
+      }
+      return { value }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', '1m'))
+    now = START + 2 * MIN
+    const reached = latch(), gate = latch()
+    hold = { reached: reached.open, gate: gate.wait }
+    const first = $.command.run(run('keepwarm', '2h'))
+    await reached.wait
+    // The turn's end finds the one-minute window over and clears it, which also cancels the window being opened.
+    await $.turn.complete(turn())
+    gate.open()
+    expect((await first).text).toBe(RAN_OUT)
+    expect(store.has('deadline:S1')).toBe(false)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+  })
+
+  test('a turn that renews always while /keepwarm 8h sets its timer leaves the command saying what is open', async ($, on) => {
+    const { holdAt } = heldClock(on)
+    const store = new Map<string, unknown>([['always', true]])
+    world(on, [], { store })
+    await $.session.start(session)
+    const hold = holdAt(3)
+    const first = $.command.run(run('keepwarm', '8h'))
+    await hold.held
+    // The turn keeps the longer window's end: it is renewed, not replaced.
+    await $.turn.complete(turn())
+    hold.release()
+    expect((await first).text).toMatch(/^keepwarm on for 8h00m/)
+    expect(store.get('deadline:S1')).toBe(START + 8 * HOUR)
+  })
+
+  test('a turn that renews always over a shorter /keepwarm as it sets its timer leaves the command saying its window is not the one open', async ($, on) => {
+    const { holdAt } = heldClock(on)
+    const store = new Map<string, unknown>([['always', true]])
+    world(on, [], { store })
+    await $.session.start(session)
+    const hold = holdAt(3)
+    const first = $.command.run(run('keepwarm', '10m every 2m'))
+    await hold.held
+    await $.turn.complete(turn())
+    hold.release()
+    expect((await first).text).toBe('keepwarm is on, but not as typed: a different window was opened while this command ran; /keepwarm status shows it')
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/^keepwarm 6h00m left/)
+    expect(store.get('deadline:S1')).toBe(START + 6 * HOUR)
+    expect(store.has('every:S1')).toBe(false)
+  })
+
+  test('a window that runs out while its own timer is being set is not reported as on', async ($, on) => {
+    const { holdAt, clock } = heldClock(on)
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    const hold = holdAt(3)
+    const first = $.command.run(run('keepwarm', '1m'))
+    await hold.held
+    // The machine slept through the minute: the read that was out comes back after the window's end.
+    clock.now = START + 2 * MIN
+    hold.release()
+    expect((await first).text).toBe(RAN_OUT)
+    expect([...store.keys()]).toEqual([])
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+  })
+
+  test('an always overtaken by a window with its own period names the setting and gives no ping advice', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    const entered = latch(), release = latch()
+    let hold = false
+    world(on, [], { store, storeGate: async (op, key) => {
+      if (hold && op === 'set' && key === 'always') {
+        hold = false
+        entered.open()
+        await release.wait
+      }
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(2 * HOUR)
+    hold = true
+    const always = $.command.run(run('keepwarm', 'always'))
+    await entered.wait
+    expect((await $.command.run(run('keepwarm', '10m every 2m'))).text).toMatch(/^keepwarm on for 10m/)
+    release.open()
+    expect((await always).text).toBe('keepwarm always on: every session is armed for up to 6h00m after its last turn; /keepwarm off turns it off for good; pings may stop sooner at the idle spending limit')
+    expect(store.get('every:S1')).toBe(2 * MIN)
+  })
+
+  test('an off overtaken by a new window says so, and that always is off', async ($, on) => {
+    mock.clock(on, { now: START })
+    const store = new Map<string, unknown>([['always', true]])
+    const entered = latch(), release = latch()
+    let hold = false
+    world(on, [], { store, storeGate: async (op, key) => {
+      if (hold && op === 'delete' && key === 'always') {
+        hold = false
+        entered.open()
+        await release.wait
+      }
+    } })
+    await $.session.start(session)
+    hold = true
+    const off = $.command.run(run('keepwarm', 'off'))
+    await entered.wait
+    expect((await $.command.run(run('keepwarm', '2h'))).text).toMatch(/^keepwarm on for 2h00m/)
+    release.open()
+    expect((await off).text).toBe(`${SUPERSEDED}; always is off for every session from its next turn`)
+    expect(store.get('deadline:S1')).toBe(START + 2 * HOUR)
+    expect(store.has('always')).toBe(false)
+  })
+
+  test('a cold write whose window an off cancels as it opens does not say keepwarm was armed', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const store = new Map<string, unknown>()
+    const entered = latch(), release = latch(), stopping = latch()
+    let hold = false
+    const w = world(on, [], { store, storeGate: async (op, key) => {
+      if (hold && op === 'set' && key === 'deadline:S1') {
+        hold = false
+        entered.open()
+        await release.wait
+      }
+      // The off's own delete of the deadline queues behind the held write; this one does not.
+      if (op === 'delete' && key === 'always') stopping.open()
+    } })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(2 * HOUR)
+    await $.prompt.submit(prompt('hi'))
+    await $.prompt.submit(prompt('hi'))
+    hold = true
+    const paid = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+    await entered.wait
+    const off = $.command.run(run('keepwarm', 'off'))
+    await stopping.wait
+    release.open()
+    await paid
+    expect((await off).text).toBe('keepwarm is off')
+    expect(w.logs.at(-1)).toBe('cold write of 200k tokens paid ($4.00).')
+    expect(store.has('deadline:S1')).toBe(false)
+  })
 })
 
 for (const [read, label] of [[999499, '999k'], [999500, '1.0M'], [1000000, '1.0M']] as const) {
@@ -1476,6 +1724,7 @@ describe('guard', () => {
     expect(resend.drop).toBe(undefined)
     expect(w.entered).toEqual(['hi'])
     expect(store.has('acked:S1')).toBe(false)
+    expect(w.logs).toEqual([expect.stringMatching(/^the prompt cache went cold 1h00m ago\. .* Sending it, since it was refused once\.$/)])
   })
 
   test('a refusal is stored for the next process', async ($, on) => {
@@ -1719,15 +1968,18 @@ describe('guard', () => {
     expect(card.text).toMatch(/reset by compaction/)
   })
 
-  test('a cold resume seeds the guard before any turn and returns the estimate line', async () => {
+  test('a cold resume seeds the guard before any turn and keeps the estimate to show', async () => {
     const s = freshState()
     const now = START
-    const line = seedFromResume(s, { source: 'resume', model: 'claude-fable-5-1', context_tokens: 396113, seconds_since_last_response: 3 * 3600, prompt_cache_likely_expired: true, estimated_cache_write_usd: 7.92 }, now)
-    expect(line).toMatch(/resuming cold\. The first message re-writes 396,113 tokens, about \$7\.92/)
+    seedFromResume(s, { source: 'resume', model: 'claude-fable-5-1', context_tokens: 396113, seconds_since_last_response: 3 * 3600, prompt_cache_likely_expired: true, estimated_cache_write_usd: 7.92 }, now)
+    expect(s.coldResume).toEqual({ tokens: 396113, usd: 7.92 })
     expect(s.ctx).toBe(396113)
     expect(s.lastRequestAt).toBe(now - 3 * HOUR)
-    expect(seedFromResume(freshState(), { source: 'startup' }, now)).toBe(null)
-    expect(seedFromResume(freshState(), { source: 'resume', context_tokens: 20000, prompt_cache_likely_expired: true }, now)).toBe(null)
+    for (const fields of [{ source: 'startup' }, { source: 'resume', context_tokens: 20000, prompt_cache_likely_expired: true }] as const) {
+      const other = freshState()
+      seedFromResume(other, fields, now)
+      expect(other.coldResume).toBe(null)
+    }
   })
 
   test('warns once when the hook form is installed beside it', async ($, on) => {
@@ -2140,8 +2392,10 @@ describe('store per session', () => {
 
 describe('prices', () => {
   for (const [model, cold, warmTurn, pings] of [
+    ['claude-opus-5-6', '1.60', '0.04', 40],
     ['claude-opus-5-5', '1.60', '0.04', 40],
     ['claude-opus-5', '2.00', '0.10', 20],
+    ['claude-sonnet-5-6', '0.80', '0.02', 40],
     ['claude-sonnet-5-5', '0.80', '0.02', 40],
     ['claude-haiku-5-5', '0.20', '0.01', 20],
     ['claude-fable-5-2', '3.20', '0.04', 80],
@@ -2155,15 +2409,24 @@ describe('prices', () => {
     ['claude-opus-4-1', '6.00', '0.30', 20],
     ['claude-opus-4-5-20251101', '2.00', '0.10', 20],
     ['claude-opus-4-5@20251101', '2.00', '0.10', 20],
-    ['anthropic.claude-opus-4-5-20251101-v1:0', '2.00', '0.10', 20],
+    ['anthropic.claude-opus-4-5-20251101-v1:0', '2.20', '0.11', 20],
     ['claude-opus-4-8', '2.00', '0.10', 20],
     ['claude-3-5-haiku-20241022', '0.32', '0.02', 20],
     ['claude-sonnet-4-6', '1.20', '0.06', 20],
     ['claude-sonnet-4-5@20250929', '1.20', '0.06', 20],
     ['claude-haiku-4-5-20251001', '0.40', '0.02', 20],
     ['claude-opus-5-5[1m]', '1.60', '0.04', 40],
-    ['us.anthropic.claude-opus-5-5', '1.60', '0.04', 40],
+    // Bedrock: a global profile at list price, a regional one 10% over it from the 4.5 models on, GovCloud 20% over it.
     ['global.anthropic.claude-sonnet-4-6-v1:0', '1.20', '0.06', 20],
+    ['global.anthropic.claude-opus-5-5', '1.60', '0.04', 40],
+    ['us.anthropic.claude-opus-5-5', '1.76', '0.04', 40],
+    ['eu.anthropic.claude-sonnet-4-6-v1:0', '1.32', '0.07', 20],
+    ['apac.anthropic.claude-haiku-5-5', '0.22', '0.01', 20],
+    ['jp.anthropic.claude-opus-5-5', '1.76', '0.04', 40],
+    ['au.anthropic.claude-haiku-4-5-20251001-v1:0', '0.44', '0.02', 20],
+    ['us.anthropic.claude-opus-4-1-20250805-v1:0', '6.00', '0.30', 20],
+    ['us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0', '1.44', '0.07', 20],
+    ['us-gov.anthropic.claude-opus-5-6', '1.92', '0.05', 40],
     ['Claude Fable 5.2', '3.20', '0.04', 80],
   ] as const) {
     test(`${model} at 200k tokens is priced from its own row`, async ($, on) => {
@@ -2177,8 +2440,8 @@ describe('prices', () => {
     })
   }
 
-  for (const model of ['claude-fable-5-3', 'claude-opus-5-6', 'claude-opus-4-9', 'claude-sonnet-6', 'claude-sonnet-4-7', 'claude-haiku-6',
-    'claude-haiku-5-5-extra', 'claude-opus-5-5-extra', 'not-claude-opus-5-5', 'claude-3-haiku-20240307', 'anthropic.claude-opus-5-5-v1-extra']) {
+  for (const model of ['claude-fable-5-3', 'claude-opus-5-7', 'claude-opus-4-9', 'claude-sonnet-6', 'claude-sonnet-4-7', 'claude-haiku-6',
+    'claude-haiku-5-5-extra', 'claude-opus-5-5-extra', 'not-claude-opus-5-5', 'claude-3-haiku-20240307', 'anthropic.claude-opus-5-5-v1-extra', 'proxy.anthropic.claude-opus-5-5', 'us-govx.anthropic.claude-opus-5-5']) {
     test(`${model}, a version the table does not list, borrows no other row`, async ($, on) => {
       mock.clock(on, { now: START })
       const w = world(on, [], { live: { tokens: 200000 } })
@@ -2187,10 +2450,59 @@ describe('prices', () => {
       await $.turn.complete(turn({ usage: usage({ model }) }))
       const card = await $.command.run(run('cache-tax', ''))
       expect(card.text).toMatch('Cold cost: n/a to re-write it (warm turn n/a)')
-      expect(card.text).not.toMatch('break-even')
+      expect(card.text).not.toMatch('Break-even')
       expect(w.logs).toEqual([`no price row for ${model} yet, so dollar figures show n/a. Token counts are unaffected. The Prices option in /config can add a row.`])
     })
   }
+
+  for (const [model, asks] of [['eu.anthropic.claude-sonnet-4-6', true], ['global.anthropic.claude-sonnet-4-6', false]] as const) {
+    test(`a dollar floor between the list price and the regional one ${asks ? 'asks' : 'sends'} on ${model}`, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const w = world(on, [], { live: { tokens: 200000 }, model })
+      await $.session.start(session)
+      await $.command.run(run('cache-tax', 'guard refuse 1.25'))
+      await $.turn.complete(turn({ usage: usage({ model }) }))
+      await clock.advance(3 * HOUR)
+      const sent = await $.prompt.submit(prompt('hi'))
+      // 6 at 1.1 is the $6.6 on the price list, with no floating-point tail on screen.
+      if (asks) expect(sent.drop).toMatch(/re-writes up to 200,000 tokens at \$6\.6\/MTok = \$1\.32 /)
+      else expect(w.logs.at(-1)).toMatch(/= \$1\.20.* Sending anyway, since it is under your \$1\.25 floor/)
+      expect(w.entered).toEqual(asks ? [] : ['hi'])
+    })
+  }
+
+  for (const [model, line] of [
+    ['jp.anthropic.claude-opus-5-5', 'Prices: list price plus 10% (a Bedrock regional endpoint) for this model'],
+    ['anthropic.claude-opus-4-5-20251101-v1:0', 'Prices: list price plus 10% (a Bedrock regional endpoint) for this model'],
+    ['us-gov.anthropic.claude-opus-5-6', 'Prices: list price plus 20% (Bedrock in GovCloud) for this model'],
+    ['global.anthropic.claude-opus-5-5', null],
+    ['us.anthropic.claude-opus-4-1-20250805-v1:0', null],
+    ['claude-opus-5-5', null],
+  ] as const) {
+    test(`the card on ${model} ${line ? 'says its price is above list' : 'has no Prices line'}`, async ($, on) => {
+      mock.clock(on, { now: START })
+      world(on, [], { live: { tokens: 200000 } })
+      await $.session.start(session)
+      await $.turn.complete(turn({ usage: usage({ model }) }))
+      const card = await $.command.run(run('cache-tax', ''))
+      if (line) expect((card.text ?? '').split('\n')).toContain(line)
+      else expect(card.text).not.toMatch(/^Prices:/m)
+    })
+  }
+
+  test('a session resumed on a regional Bedrock id is quoted at the regional price, not at a list-price estimate', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 200000 } })
+    await $.session.start(session)
+    const resumed = { session_id: 'S1', source: 'resume' as const, seconds_since_last_response: 7200, context_tokens: 200000, prompt_cache_likely_expired: true, estimated_cache_write_usd: 1.6 }
+    await $.classic.SessionStart({ ...resumed, model: 'us.anthropic.claude-opus-5-5' })
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $1.76 · /clear starts without them')
+    // At list price Claude Code's own estimate stands, whatever the mod's row would give ($1.60 here).
+    await $.classic.SessionStart({ ...resumed, model: 'global.anthropic.claude-opus-5-5', estimated_cache_write_usd: 1.5 })
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $1.50 · /clear starts without them')
+    await $.classic.SessionStart({ ...resumed, model: 'us.anthropic.claude-opus-4-1-20250805-v1:0', estimated_cache_write_usd: 5.5 })
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $5.50 · /clear starts without them')
+  })
 
   test('a cold write on a model with no price row is counted and never totalled as $0.00', async ($, on) => {
     const clock = mock.clock(on, { now: START })
@@ -2484,7 +2796,7 @@ describe('keepwarm input', () => {
       const reply = await $.command.run(run('keepwarm', args))
       expect(reply.text).toBe(args.startsWith('off ') ? 'off takes no other words; keepwarm is unchanged'
         : args.startsWith('status ') ? 'status takes no other words; keepwarm is unchanged'
-        : 'keepwarm takes a window from 1m to 168h, such as 6h or 90m, or always, off, or status; keepwarm is unchanged')
+        : 'keepwarm takes a window from 1m to 168h, such as 6h, 90m or 2h30m, a time such as 19:00 or 2026-12-23 08:30, or always, off, or status; keepwarm is unchanged')
       expect([...store]).toEqual(before)
       expect(writes).toEqual([])
       expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/24h00m left · ping in 50m/)
@@ -2562,7 +2874,7 @@ describe('keepwarm input', () => {
       world(on, [])
       await $.session.start(session)
       const r = await $.command.run(run('keepwarm', args))
-      expect(r.text).toBe('keepwarm takes a window from 1m to 168h, such as 6h or 90m, or always, off, or status; keepwarm is unchanged')
+      expect(r.text).toBe('keepwarm takes a window from 1m to 168h, such as 6h, 90m or 2h30m, a time such as 19:00 or 2026-12-23 08:30, or always, off, or status; keepwarm is unchanged')
     })
   }
 
@@ -3840,7 +4152,7 @@ describe('always, from the PR review', () => {
     await $.session.start(session)
     await $.turn.complete(turn())
     const r = await $.command.run(run('keepwarm', '48h every 2m'))
-    expect(r.text).toMatch(/Always is on, so your next turn makes it at least 6h00m at one ping per 50m$/)
+    expect(r.text).toMatch(/Always is on, so your next turn makes it at least 6h00m at one ping per 50m\.\n/)
     await $.turn.complete(turn())
     expect(store.get('deadline:S1')).toBe(START + 48 * HOUR)
     expect(store.has('every:S1')).toBe(false)
@@ -4187,10 +4499,10 @@ describe('a managed plugin above the user tier', () => {
     const w = world(on, [], { live: { tokens: 200000 } })
     await $.session.start(session)
     await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 7200, context_tokens: 200000, prompt_cache_likely_expired: true })
-    expect(w.logs.length).toBe(1)
-    expect(w.logs[0]).toMatch(/^resuming cold/)
+    expect(w.logs).toEqual([])
+    expect(w.status.at(-1)).toMatch(/^the next message re-writes 200k tokens/)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 1h00m ago/)
-    expect(w.logs.length).toBe(1)
+    expect(w.logs).toEqual([])
   })
 
   test('an in-process resume moves the guard to the new transcript and keeps the window', { plugins: [managed] }, async ($, on) => {
@@ -4336,10 +4648,11 @@ describe('a managed plugin above the user tier', () => {
     await clock.advance(3 * HOUR)
     sid = 'S2'
     await $.classic.SessionStart({ session_id: 'S2', source: 'resume', seconds_since_last_response: 7200, context_tokens: 200000, prompt_cache_likely_expired: true })
-    expect(w.logs.at(-1)).toMatch(/^resuming cold/)
+    expect(w.status.at(-1)).toMatch(/^the next message re-writes 200k tokens/)
     await end($, 'S1', 'resume')
+    expect(w.status.at(-1)).toMatch(/^the next message re-writes 200k tokens/)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 1h00m ago/)
-    expect(w.logs.length).toBe(1)
+    expect(w.logs).toEqual([])
   })
 
   test('a window carried through a resume moves to the new id, so off and the old session find the right keys', { plugins: [managed] }, async ($, on) => {
@@ -4390,10 +4703,10 @@ describe('a managed plugin above the user tier', () => {
     await resuming
     held.release()
     await ending
-    expect(w.logs.length).toBe(1)
-    expect(w.logs[0]).toMatch(/^resuming cold/)
+    expect(w.logs).toEqual([])
+    expect(w.status.at(-1)).toMatch(/^the next message re-writes 200k tokens/)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold 1h00m ago/)
-    expect(w.logs.length).toBe(1)
+    expect(w.logs).toEqual([])
   })
 
   test('an end cut short in its store cleanup has already dropped the old timer and id', { plugins: [managed] }, async ($, on) => {
@@ -4540,6 +4853,34 @@ describe('always with a window of its own', () => {
     sid = 'S2'
     await $.classic.SessionStart({ source: 'clear' })
     expect(store.get('deadline:S2')).toBe(START + 24 * HOUR)
+  })
+
+  for (const [left, kept] of [[30, 30], [6, 24]] as const) {
+    test(`a restart ${left > 24 ? 'keeps' : 'stretches'} a window with ${left}h left`, async ($, on) => {
+      mock.clock(on, { now: START })
+      const store = always24h().set('deadline:S1', START + left * HOUR)
+      world(on, [], { store })
+      await $.session.start(session)
+      expect(store.get('deadline:S1')).toBe(START + kept * HOUR)
+    })
+  }
+
+  test('a longer window is carried through an in-process resume, and ends with a /clear', async ($, on) => {
+    mock.clock(on, { now: START })
+    let sid = 'S1'
+    const store = always24h()
+    world(on, [], { store, sid: () => sid })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await $.command.run(run('keepwarm', '30h'))
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+    expect(store.get('deadline:S2')).toBe(START + 30 * HOUR)
+    await $.session.end({ reason: 'clear', sessionId: 'S2', resume: { id: 'S2' } })
+    sid = 'S3'
+    await $.classic.SessionStart({ source: 'clear', session_id: 'S3' })
+    expect(store.get('deadline:S3')).toBe(START + 24 * HOUR)
   })
 
   test('bare /keepwarm always goes back to six hours', async ($, on) => {
@@ -5840,7 +6181,8 @@ describe('guard limits', () => {
       current = model
       await clock.advance(70 * MIN)
       expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
-      expect(w.logs.at(-1)).toMatch(/= \$3\.21 /)
+      // The Mythos id is a regional Bedrock one, 10% over the $3.21 its list row gives.
+      expect(w.logs.at(-1)).toMatch(model.startsWith('us.') ? /= \$3\.53 / : /= \$3\.21 /)
       expect(w.logs.at(-1)).toMatch(note)
       expect(w.entered).toEqual(['hi'])
     })
@@ -6989,7 +7331,7 @@ describe('the cache lifetime Claude Code reports', () => {
     await clock.advance(50 * MIN)
     expect(w.forks.length).toBe(0)
     expect(w.status.at(-1)).toMatch(/^keepwarm 5h10m left · no pings: this cache lasts 5m, and a ping every 50m cannot hold it/)
-    expect((await $.command.run(run('keepwarm', 'always'))).text).toBe('keepwarm always on: every session is armed for up to 6h00m after its last turn; /keepwarm off turns it off for good. No ping goes out here: this cache lasts 5m, and a ping every 50m cannot hold it; pings may stop sooner at the idle spending limit')
+    expect((await $.command.run(run('keepwarm', 'always'))).text).toBe('keepwarm always on: every session is armed for up to 6h00m after its last turn; /keepwarm off turns it off for good. No ping goes out here: this cache lasts 5m, and a ping every 50m cannot hold it')
   })
 
   test('a report naming five minutes while a ping timer waits cancels that ping', async ($, on) => {
@@ -8297,6 +8639,10 @@ describe('the Prices option', () => {
     expect(pricesFrom({ prices: '{"fable-5-3": [0.2, 16, 40]}' })).toEqual({ prices: { 'fable-5-3': [0.2, 16, 40] }, error: null })
     expect(pricesFrom({ prices: '{"claude-fable-5-3[1m]": [0.2, 16, 40], "us.anthropic.claude-opus-5-5-v1:0": [1, 2, 3]}' }))
       .toEqual({ prices: { 'fable-5-3': [0.2, 16, 40], 'opus-5-5': [1, 2, 3] }, error: null })
+    // A row under a Bedrock region prefix is the model's own row. Under any other prefix it is another id's, and sits beside it.
+    expect(pricesFrom({ prices: '{"jp.anthropic.claude-haiku-4-5-20251001-v1:0": [1, 2, 3]}' })).toEqual({ prices: { 'haiku-4-5': [1, 2, 3] }, error: null })
+    expect(pricesFrom({ prices: '{"proxy.anthropic.claude-opus-5-5": [1, 2, 3], "claude-opus-5-5": [4, 5, 6]}' }))
+      .toEqual({ prices: { 'proxy-anthropic-claude-opus-5-5': [1, 2, 3], 'opus-5-5': [4, 5, 6] }, error: null })
     // One spelling typed twice is JSON's to settle before this mod sees it: the last one stands, as the README says.
     expect(pricesFrom({ prices: '{"fable-5-3": [0.2, -16, 40], "fable-5-3": [0.2, 16, 40]}' })).toEqual({ prices: { 'fable-5-3': [0.2, 16, 40] }, error: null })
   })
@@ -8313,6 +8659,17 @@ describe('the Prices option', () => {
     expect(text).not.toMatch(/12\.5/)
     await clock.advance(61 * MIN)
     expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/Sending this re-writes up to 200,000 tokens at \$12\.5\/MTok = \$2\.50/)
+    expect(ignored(w.logs)).toEqual([])
+  })
+
+  test('a row for a regional Bedrock id is the rate as typed, with nothing added for the endpoint', own('{"jp.anthropic.claude-opus-5-5": [0.4, 10, 20]}'), async ($, on) => {
+    mock.clock(on, { now: START })
+    const w = world(on, [], big)
+    await $.session.start(session)
+    await $.turn.complete(turn({ usage: usage({ model: 'jp.anthropic.claude-opus-5-5' }) }))
+    const text = await card($)
+    expect(text).toMatch('Cold cost: $2.00 to re-write it (warm turn $0.08)')
+    expect(text).toMatch(/^Prices: yours for this model, from the Prices option, not list price$/m)
     expect(ignored(w.logs)).toEqual([])
   })
 
@@ -8395,7 +8752,8 @@ describe('the Prices option', () => {
     const w = world(on, [], big)
     await $.session.start(session)
     await $.classic.SessionStart({ session_id: 'S1', source: 'resume', seconds_since_last_response: 7200, context_tokens: 200000, prompt_cache_likely_expired: true, estimated_cache_write_usd: 4 })
-    expect(w.logs).toEqual(['resuming cold. The first message re-writes 200,000 tokens, about $2.50. /clear and paste a summary if you only need the conclusions.'])
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $2.50 · /clear starts without them')
+    expect(w.logs).toEqual([])
   })
 
   test('a row stands at every prompt length: the built-in long-prompt tier is not mixed in', own('{"haiku-5-5": [0.02, 0.4, 1]}'), async ($, on) => {
@@ -9255,4 +9613,2143 @@ describe('text that reads the same in a terminal and in the Desktop app', () => 
     expect(w.entered).toEqual(['hi'])
     expect(asked.length).toBe(3)
   })
+})
+
+describe('keepwarm until a time', () => {
+  // Local time, as a person types it, so these hold in any time zone.
+  const at = (day: number, hour: number, minute = 0) => new Date(2026, 11, day, hour, minute).getTime()
+  const NOW = at(22, 13, 48)
+
+  test('parses a time, and a date with a time, and nothing else', () => {
+    expect(parseClockTime('19:00')).toEqual({ day: null, hour: 19, minute: 0 })
+    expect(parseClockTime('7:05')).toEqual({ day: null, hour: 7, minute: 5 })
+    expect(parseClockTime('2026-12-23 08:30')).toEqual({ day: [2026, 12, 23], hour: 8, minute: 30 })
+    expect(parseClockTime('2026-12-23T08:30')).toEqual({ day: [2026, 12, 23], hour: 8, minute: 30 })
+    for (const text of ['24:00', '19:60', '19', '19:0', '2026-02-30 10:00', '2026-13-01 10:00', '2026-12-23', '23-12-2026 08:30', '6h']) expect(parseClockTime(text)).toBe(null)
+  })
+
+  test('a bare time is its next occurrence, over a month end too', () => {
+    const time = parseClockTime('09:00')!
+    expect(clockTimeAt(time, at(22, 8, 59))).toBe(at(22, 9))
+    expect(clockTimeAt(time, at(22, 9))).toBe(at(23, 9))
+    expect(clockTimeAt(time, at(31, 10))).toBe(new Date(2027, 0, 1, 9).getTime())
+    expect(fmtClockTime(at(22, 19), NOW)).toBe('19:00')
+    expect(fmtClockTime(at(23, 9), NOW)).toBe('2026-12-23 09:00')
+  })
+
+  for (const [args, deadline, reply] of [
+    ['19:00', at(22, 19), /^keepwarm on until 19:00 \(5h12m\), a ping 50m after/],
+    ['09:15', at(23, 9, 15), /^keepwarm on until 2026-12-23 09:15 \(19h27m\), a ping 50m after/],
+    ['2026-12-24 08:30', at(24, 8, 30), /^keepwarm on until 2026-12-24 08:30 \(42h42m\), a ping 50m after/],
+    ['2026-12-22T19:00 every 10m', at(22, 19), /^keepwarm on until 19:00 \(5h12m\), a ping 10m after/],
+  ] as const) {
+    test(`/keepwarm ${args} arms at once until that moment`, async ($, on) => {
+      mock.clock(on, { now: NOW })
+      const store = new Map<string, unknown>()
+      world(on, [], { store })
+      await $.session.start(session)
+      await $.turn.complete(turn())
+      expect((await $.command.run(run('keepwarm', args))).text).toMatch(reply)
+      expect(store.get('deadline:S1')).toBe(deadline)
+      expect(store.get('every:S1')).toBe(args.endsWith('every 10m') ? 10 * MIN : undefined)
+    })
+  }
+
+  for (const [args, reply] of [
+    ['2026-12-22 13:00', '13:00 has already passed; keepwarm is unchanged'],
+    ['2026-12-21 13:00', '2026-12-21 13:00 has already passed; keepwarm is unchanged'],
+    ['2027-01-20 08:00', '2027-01-20 08:00 is 28d 18h away, and keepwarm takes at most 168h; keepwarm is unchanged'],
+    ['19:00 off', 'keepwarm takes a window from 1m to 168h, such as 6h, 90m or 2h30m, a time such as 19:00 or 2026-12-23 08:30, or always, off, or status; keepwarm is unchanged'],
+    ['always 19:00', 'always takes one window from 1h to 168h, such as always 24h'],
+  ] as const) {
+    test(`/keepwarm ${args} is refused and leaves the window alone`, async ($, on) => {
+      mock.clock(on, { now: NOW })
+      const store = new Map<string, unknown>()
+      world(on, [], { store })
+      await $.session.start(session)
+      await $.command.run(run('keepwarm', '2h30m'))
+      expect((await $.command.run(run('keepwarm', args))).text).toBe(reply)
+      expect(store.get('deadline:S1')).toBe(NOW + 150 * MIN)
+    })
+  }
+
+  test('a time less than a minute away is refused, not taken as tomorrow', async ($, on) => {
+    mock.clock(on, { now: at(22, 19) - 20 * 1000 })
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    expect((await $.command.run(run('keepwarm', '19:00'))).text).toBe('19:00 is less than a minute away; keepwarm is unchanged')
+    expect(store.has('deadline:S1')).toBe(false)
+  })
+
+  // The clock read that checks a time is held open while another command runs.
+  for (const [later, held, deadline] of [
+    ['off', 'keepwarm was superseded by a newer command or conversation', undefined],
+    ['20:00', 'keepwarm was superseded by a newer command or conversation', at(22, 20)],
+    ['2026-12-21 10:00', /^keepwarm on until 19:00/, at(22, 19)],
+  ] as const) {
+    test(`/keepwarm ${later} typed while 19:00 reads the clock`, async ($, on) => {
+      let hold = false
+      let release = () => {}
+      let reading = () => {}
+      const holding = new Promise<void>(done => { reading = done })
+      on('clock.now', async () => {
+        if (hold) {
+          hold = false
+          await new Promise<void>(done => { release = done; reading() })
+        }
+        return { value: NOW }
+      })
+      on('clock.after', () => new Promise<{ value: void }>(() => {}))
+      on('clock.every', () => new Promise<{ value: void }>(() => {}))
+      const store = new Map<string, unknown>()
+      world(on, [], { store })
+      await $.session.start(session)
+      hold = true
+      const first = $.command.run(run('keepwarm', '19:00'))
+      await holding
+      await $.command.run(run('keepwarm', later))
+      release()
+      const text = (await first).text
+      if (typeof held === 'string') expect(text).toBe(held)
+      else expect(text).toMatch(held)
+      expect(store.get('deadline:S1')).toBe(deadline)
+    })
+  }
+
+  for (const [what, seat] of [
+    ['a /keepwarm status', ($: Engine) => $.command.run(run('keepwarm', 'status'))],
+    ['the session start', ($: Engine) => $.classic.SessionStart({ source: 'clear', session_id: 'S2' })],
+  ] as const) {
+    test(`a time typed while a /clear is under way is armed when ${what} names the session during its clock read`, async ($, on) => {
+      let hold = false
+      let release = () => {}
+      let reading = () => {}
+      const holding = new Promise<void>(done => { reading = done })
+      on('clock.now', async () => {
+        if (hold) {
+          hold = false
+          await new Promise<void>(done => { release = done; reading() })
+        }
+        return { value: NOW }
+      })
+      on('clock.after', () => new Promise<{ value: void }>(() => {}))
+      on('clock.every', () => new Promise<{ value: void }>(() => {}))
+      const store = new Map<string, unknown>()
+      let sid = 'S1'
+      world(on, [], { store, sid: () => sid })
+      await $.session.start(session)
+      await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      sid = 'S2'
+      hold = true
+      const first = $.command.run(run('keepwarm', '19:00'))
+      await holding
+      await seat($)
+      release()
+      expect((await first).text).toMatch(/^keepwarm on until 19:00 \(5h12m\)/)
+      expect(store.get('deadline:S2')).toBe(at(22, 19))
+      expect(store.has('deadline:S1')).toBe(false)
+    })
+  }
+
+  test('a turn that renews always while a later time sets its timer leaves the time named in the reply', async ($, on) => {
+    // Read 4 is taken as the timer is set. 22:00 is past always's six hours, so the turn keeps that end.
+    let reads = 0
+    let release = () => {}
+    let reading = () => {}
+    const holding = new Promise<void>(done => { reading = done })
+    on('clock.now', async () => {
+      if (++reads === 4) await new Promise<void>(done => { release = done; reading() })
+      return { value: NOW }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const store = new Map<string, unknown>([['always', true]])
+    world(on, [], { store })
+    await $.session.start(session)
+    reads = 0
+    const first = $.command.run(run('keepwarm', '22:00'))
+    await holding
+    await $.turn.complete(turn())
+    release()
+    expect((await first).text).toMatch(/^keepwarm on until 22:00 \(8h12m\)/)
+    expect(store.get('deadline:S1')).toBe(at(22, 22))
+  })
+
+  test('an off while a time sets its timer leaves it off, and the time says it was overtaken', async ($, on) => {
+    // Reads 1 to 3 check the time; read 4 is taken as the timer is set, after the window is stored.
+    let reads = 0
+    let release = () => {}
+    let reading = () => {}
+    const holding = new Promise<void>(done => { reading = done })
+    on('clock.now', async () => {
+      if (++reads === 4) await new Promise<void>(done => { release = done; reading() })
+      return { value: NOW }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    reads = 0
+    const first = $.command.run(run('keepwarm', '19:00'))
+    await holding
+    expect(store.get('deadline:S1')).toBe(at(22, 19))
+    expect((await $.command.run(run('keepwarm', 'off'))).text).toBe('keepwarm is off')
+    release()
+    expect((await first).text).toBe('keepwarm was superseded by a newer command or conversation')
+    expect(store.has('deadline:S1')).toBe(false)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+  })
+
+  test('a /clear and a resume of the same session while a time reads the clock leave it unarmed', async ($, on) => {
+    let hold = false
+    let release = () => {}
+    let reading = () => {}
+    const holding = new Promise<void>(done => { reading = done })
+    on('clock.now', async () => {
+      if (hold) {
+        hold = false
+        await new Promise<void>(done => { release = done; reading() })
+      }
+      return { value: NOW }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const store = new Map<string, unknown>()
+    let sid = 'S1'
+    world(on, [], { store, sid: () => sid })
+    await $.session.start(session)
+    hold = true
+    const first = $.command.run(run('keepwarm', '19:00'))
+    await holding
+    await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'clear', session_id: 'S2' })
+    await $.session.end({ reason: 'resume', sessionId: 'S2', resume: { id: 'S2' } })
+    sid = 'S1'
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S1' })
+    release()
+    expect((await first).text).toBe('keepwarm was superseded by a newer command or conversation')
+    expect(store.has('deadline:S1')).toBe(false)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+  })
+
+  // The clock moves on between two of the command's own reads, as when a laptop wakes.
+  for (const read of [1, 2]) {
+    const jumping = (on: On, from: number, to: number) => {
+      let now = from
+      let reads: number | null = null
+      on('clock.now', () => {
+        const value = now
+        if (reads !== null && ++reads === read) now = to
+        return { value }
+      })
+      on('clock.after', () => new Promise<{ value: void }>(() => {}))
+      on('clock.every', () => new Promise<{ value: void }>(() => {}))
+      return () => { reads = 0 }
+    }
+
+    test(`a clock that jumps a minute after read ${read} of the command still stores the time typed`, async ($, on) => {
+      const start = jumping(on, NOW, NOW + MIN)
+      const store = new Map<string, unknown>()
+      world(on, [], { store })
+      await $.session.start(session)
+      start()
+      expect((await $.command.run(run('keepwarm', '19:00'))).text).toMatch(/^keepwarm on until 19:00 \(5h11m\)/)
+      expect(store.get('deadline:S1')).toBe(at(22, 19))
+    })
+
+    for (const [what, to, reply] of [
+      ['past the time', at(22, 19) + 5000, '19:00 has already passed; keepwarm is unchanged'],
+      ['to under a minute before it', at(22, 19) - 5000, '19:00 is less than a minute away; keepwarm is unchanged'],
+    ] as const) {
+      test(`a clock that jumps ${what} after read ${read} of the command leaves the open window alone`, async ($, on) => {
+        const start = jumping(on, at(22, 18), to)
+        const store = new Map<string, unknown>()
+        world(on, [], { store })
+        await $.session.start(session)
+        await $.command.run(run('keepwarm', '2h30m every 10m'))
+        start()
+        expect((await $.command.run(run('keepwarm', '19:00'))).text).toBe(reply)
+        expect(store.get('deadline:S1')).toBe(at(22, 20, 30))
+        expect(store.get('every:S1')).toBe(10 * MIN)
+        expect((await $.command.run(run('keepwarm', 'status'))).text).toMatch(/1h(29|30)m left/)
+      })
+    }
+  }
+
+  // A time refused at its last check has overtaken nothing. The clock crosses the one-minute line after the first read
+  // of the command, while something older is held open.
+  const crossing = (on: On) => {
+    const state = { now: at(22, 18, 59) - 100, reads: null as number | null, hold: false, release: () => {} }
+    let reading = () => {}
+    const holding = new Promise<void>(done => { reading = done })
+    const wait = async () => {
+      if (!state.hold) return
+      state.hold = false
+      await new Promise<void>(done => { state.release = done; reading() })
+    }
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const read = () => {
+      const value = state.now
+      if (state.reads !== null && ++state.reads === 1) state.now += 200
+      return { value }
+    }
+    return { state, holding, wait, read }
+  }
+  const TOO_CLOSE = '19:00 is less than a minute away; keepwarm is unchanged'
+
+  test('an off waiting on the clock is not superseded by a time refused at its last check', async ($, on) => {
+    const { state, holding, wait, read } = crossing(on)
+    on('clock.now', async () => { await wait(); return read() })
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', 'always'))
+    expect(store.has('deadline:S1')).toBe(true)
+    state.hold = true
+    const off = $.command.run(run('keepwarm', 'off'))
+    await holding
+    state.reads = 0
+    expect((await $.command.run(run('keepwarm', '19:00'))).text).toBe(TOO_CLOSE)
+    expect(state.reads).toBeGreaterThan(1)
+    state.release()
+    expect((await off).text).toBe('keepwarm is off, and always is off for every session from its next turn')
+    expect(store.has('always')).toBe(false)
+    expect(store.has('deadline:S1')).toBe(false)
+    expect((await $.command.run(run('keepwarm', 'status'))).text).toBe('keepwarm is off')
+  })
+
+  test('a paid cold write waiting on its usage read still opens its window after a time refused at its last check', async ($, on) => {
+    const { state, holding, wait, read } = crossing(on)
+    on('clock.now', read)
+    const store = new Map<string, unknown>()
+    const w = world(on, [], { store, usageGate: wait })
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    state.hold = true
+    const paid = $.turn.complete(turn({ usage: usage({ cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) }))
+    await holding
+    state.reads = 0
+    expect((await $.command.run(run('keepwarm', '19:00'))).text).toBe(TOO_CLOSE)
+    expect(state.reads).toBeGreaterThan(1)
+    expect(store.has('deadline:S1')).toBe(false)
+    state.release()
+    await paid
+    expect(w.logs.at(-1)).toMatch(/^cold write of 200k tokens paid .* Keepwarm armed for up to 3h00m/)
+    expect(store.get('deadline:S1')).toBe(state.now + 3 * HOUR)
+  })
+
+  test('an older time accepted while a newer one reads the clock does not supersede it', async ($, on) => {
+    // The older time waits at its first read and the newer one at its second, so the older is accepted in between.
+    const gates: Array<() => void> = []
+    let held: number[] = []
+    let reads = 0
+    let waiting = () => {}
+    on('clock.now', async () => {
+      if (held.includes(++reads)) await new Promise<void>(done => { gates.push(done); waiting() })
+      return { value: NOW }
+    })
+    on('clock.after', () => new Promise<{ value: void }>(() => {}))
+    on('clock.every', () => new Promise<{ value: void }>(() => {}))
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    reads = 0
+    held = [1, 3]
+    const atGate = () => new Promise<void>(done => { waiting = done })
+    let gate = atGate()
+    const older = $.command.run(run('keepwarm', '19:00'))
+    await gate
+    gate = atGate()
+    const newer = $.command.run(run('keepwarm', '20:00'))
+    await gate
+    gates[0]!()
+    expect((await older).text).toMatch(/^keepwarm on until 19:00/)
+    expect(store.get('deadline:S1')).toBe(at(22, 19))
+    gates[1]!()
+    expect((await newer).text).toMatch(/^keepwarm on until 20:00/)
+    expect(store.get('deadline:S1')).toBe(at(22, 20))
+  })
+
+  // The times this machine's time zone skips and repeats in 2027. A zone without daylight saving has neither, and these
+  // then check nothing. `claude plugin test` keeps the machine's own zone whatever TZ says, so to run them under another
+  // zone, change the machine's. Steps of 15 minutes, since not every zone changes its clocks on a whole hour of UTC.
+  const STEP = 15 * MIN
+  const shifts = Array.from({ length: 365 * 24 * 4 }, (_, i) => new Date(2027, 0, 1).getTime() + i * STEP)
+    .map(t => ({ t, by: new Date(t - STEP).getTimezoneOffset() - new Date(t).getTimezoneOffset() }))
+  const forward = shifts.find(shift => shift.by > 0)
+  const back = shifts.find(shift => shift.by < 0)
+  // Halfway through what is skipped: 02:30 in New York and Amsterdam, 02:15 on Lord Howe Island. Counted back from what
+  // the clocks show right after the change, in UTC fields, since the time itself does not exist here.
+  const skippedOn = ({ t, by }: { t: number; by: number }) => {
+    const d = new Date(t)
+    const wall = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes()) - by / 2 * MIN)
+    return { day: [wall.getUTCFullYear(), wall.getUTCMonth() + 1, wall.getUTCDate()] as [number, number, number], hour: wall.getUTCHours(), minute: wall.getUTCMinutes() }
+  }
+
+  test('a time the clocks skip is no time at all, and once past it the bare time is tomorrow\'s', () => {
+    if (forward === undefined) return
+    const time = skippedOn(forward)
+    expect(clockTimeAt(time, forward.t - 5 * HOUR)).toBe(null)
+    expect(clockTimeAt({ ...time, day: null }, forward.t - HOUR)).toBe(null)
+    expect(clockTimeAt({ ...time, day: null }, forward.t + 10 * MIN)).toBe(new Date(time.day[0], time.day[1] - 1, time.day[2] + 1, time.hour, time.minute).getTime())
+  })
+
+  test('/keepwarm refuses a time the clocks skip and leaves the window alone', async ($, on) => {
+    if (forward === undefined) return
+    const { hour, minute } = skippedOn(forward)
+    const typed = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`
+    mock.clock(on, { now: forward.t - HOUR })
+    const store = new Map<string, unknown>()
+    world(on, [], { store })
+    await $.session.start(session)
+    await $.command.run(run('keepwarm', '2h30m'))
+    expect((await $.command.run(run('keepwarm', typed))).text).toBe(`the clocks skip ${typed} when they go forward; keepwarm is unchanged`)
+    expect(store.get('deadline:S1')).toBe(forward.t + 90 * MIN)
+  })
+
+  test('a time the clocks repeat is taken at its next pass, whether they go back an hour or 30 minutes', () => {
+    if (back === undefined) return
+    // Halfway through what is repeated: 01:30 in New York, 01:45 on Lord Howe Island.
+    const half = -back.by / 2 * MIN
+    const middle = new Date(back.t + half)
+    const time = { day: null, hour: middle.getHours(), minute: middle.getMinutes() }
+    expect(clockTimeAt(time, back.t - HOUR)).toBe(back.t - half)
+    expect(clockTimeAt(time, back.t)).toBe(back.t + half)
+  })
+})
+
+describe('a cold session opened again', () => {
+  const cold = { session_id: 'S1', source: 'resume' as const, model: 'claude-fable-5-1', seconds_since_last_response: 7200, context_tokens: 200000, prompt_cache_likely_expired: true, estimated_cache_write_usd: 4 }
+  const NOTICE = 'the next message re-writes 200k tokens, about $4.00 · /clear starts without them'
+  const settle = () => new Promise<void>(r => { (globalThis as unknown as { setTimeout(fn: () => void, ms: number): unknown }).setTimeout(r, 20) })
+  const request = async ($: Engine, agentId?: string) => {
+    for await (const c of $.turn.step({ turnId: 'first', index: 0, model: 'claude-fable-5-1', messageCount: 3, agentId })) void c
+  }
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    test(`${surface}: the price is in the row, with keepwarm off, and never in the transcript`, async ($, on) => {
+      mock.clock(on, { now: START + 3 * HOUR })
+      const w = world(on, [], { live: { tokens: 200000 } })
+      await $.session.start({ ...session, surface })
+      await $.classic.SessionStart(cold)
+      const ui = await $.ui.mount({ plugin: 'cache-tax', surface, component: 'AbovePrompt', props: bandProps })
+      expect((await ui.find({ type: 'Text', text: 'cache-tax' }))?.text).toBe(` cache-tax · cold · ${NOTICE}`)
+      expect(w.logs).toEqual([])
+      expect(w.status.at(-1)).toBe(undefined)
+    })
+  }
+
+  test('the resume event ahead of the session start leaves the price in the row', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 200000 } })
+    await $.classic.SessionStart(cold)
+    await $.session.start({ ...session, surface: 'terminal' })
+    const ui = await $.ui.mount({ plugin: 'cache-tax', surface: 'terminal', component: 'AbovePrompt', props: bandProps })
+    expect((await ui.find({ type: 'Text', text: 'cache-tax' }))?.text).toBe(` cache-tax · cold · ${NOTICE}`)
+    expect(w.logs).toEqual([])
+  })
+
+  test('a desktop app that attaches after the resume takes the price from the status entry into its row', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 200000 } })
+    await $.session.start({ ...session, isInteractive: false })
+    await $.classic.SessionStart(cold)
+    expect(w.status.at(-1)).toBe(NOTICE)
+    await $.session.attach({ surface: 'desktop', clientId: 'desktop:default' })
+    expect(w.status.at(-1)).toBe(undefined)
+    const ui = await $.ui.mount({ plugin: 'cache-tax', surface: 'desktop', component: 'AbovePrompt', props: bandProps })
+    expect((await ui.find({ type: 'Text', text: 'cache-tax' }))?.text).toBe(` cache-tax · cold · ${NOTICE}`)
+  })
+
+  test('Display status names the mod and the state beside the price', { options: { display: 'status' } }, async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 200000 } })
+    await $.session.start({ ...session, surface: 'terminal' })
+    await $.classic.SessionStart(cold)
+    expect(w.status.at(-1)).toBe(`cache-tax · cold · ${NOTICE}`)
+  })
+
+  test('it stays through commands, a refused message and a subagent, and goes when a main request starts', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 200000 } })
+    await $.session.start(session)
+    await $.classic.SessionStart(cold)
+    await $.command.run(run('cache-tax', ''))
+    await $.command.run(run('keepwarm', 'status'))
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold/)
+    await request($, 'worker')
+    expect(w.status.at(-1)).toBe(NOTICE)
+    expect((await $.prompt.submit(prompt('hi'))).drop).toBe(undefined)
+    expect(w.status.at(-1)).toBe(NOTICE)
+    await request($)
+    expect(w.status.at(-1)).toBe(undefined)
+  })
+
+  test('guard warn has the price on screen before the send', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { store: new Map<string, unknown>([['guard', 'warn']]), live: { tokens: 200000 } })
+    await $.session.start(session)
+    await $.classic.SessionStart(cold)
+    expect(w.status.at(-1)).toBe(NOTICE)
+    expect(w.logs).toEqual([])
+    await $.prompt.submit(prompt('hi'))
+    expect(w.logs.length).toBe(1)
+  })
+
+  test('with a window open the row carries one price, the one the resume named', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { store: new Map<string, unknown>([['deadline:S1', START + 5 * HOUR]]), live: { tokens: 200000 } })
+    await $.session.start(session)
+    await $.classic.SessionStart({ ...cold, estimated_cache_write_usd: 1.23 })
+    expect(w.status.at(-1)).toBe('keepwarm paused · cold now, no pings until the next turn · window ends in 2h00m · the next message re-writes 200k tokens, about $1.23 · /clear starts without them')
+  })
+
+  for (const [name, change] of [
+    ['a /clear', async ($: Engine, move: (id: string) => void) => {
+      await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      move('S2')
+      await $.classic.SessionStart({ session_id: 'S2', source: 'clear' })
+    }],
+    ['a move to a warm conversation', async ($: Engine, move: (id: string) => void) => {
+      await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+      move('S2')
+      await $.classic.SessionStart({ ...cold, session_id: 'S2', seconds_since_last_response: 60, prompt_cache_likely_expired: false })
+    }],
+    ['a compaction', async ($: Engine) => {
+      await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    }],
+  ] as const) {
+    test(`${name} takes it off`, async ($, on) => {
+      mock.clock(on, { now: START + 3 * HOUR })
+      let sid = 'S1'
+      const w = world(on, [], { sid: () => sid, live: { tokens: 200000 } })
+      await $.session.start(session)
+      await $.classic.SessionStart(cold)
+      expect(w.status.at(-1)).toBe(NOTICE)
+      await change($, id => { sid = id })
+      expect(w.status.at(-1)).toBe(undefined)
+    })
+  }
+
+  test('a turn that raised no step takes it off as it ends', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 200000 } })
+    await $.session.start(session)
+    await $.classic.SessionStart(cold)
+    await $.turn.complete(turn())
+    expect(w.status.filter(Boolean)).toEqual([NOTICE])
+    expect(w.status.at(-1)).toBe(undefined)
+  })
+
+  test('an ended conversation takes its price along at once, with a slow store and nothing heard of the next', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const entered = latch(), release = latch()
+    const w = world(on, [], { store: new Map<string, unknown>(), live: { tokens: 200000 }, storeGate: async op => {
+      if (op === 'delete') { entered.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    await $.classic.SessionStart(cold)
+    expect(w.status.at(-1)).toBe(NOTICE)
+    const ending = $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    await entered.wait
+    await settle()
+    expect(w.status.at(-1)).toBe(undefined)
+    release.open()
+    await ending
+  })
+
+  test('a /keepwarm off while the saved ping is read leaves the price on screen', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const entered = latch(), release = latch()
+    const store = new Map<string, unknown>([['warm:S1', { at: START }], ['deadline:S1', START + 5 * HOUR]])
+    const w = world(on, [], { store, live: { tokens: 200000 }, storeGate: async (op, key) => {
+      if (op === 'get' && key === 'warm:S1') { entered.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const resuming = $.classic.SessionStart(cold)
+    await entered.wait
+    await $.command.run(run('keepwarm', 'off'))
+    release.open()
+    await resuming
+    expect(w.status.at(-1)).toBe(NOTICE)
+  })
+
+  const switched = (to_model: string, estimated_cache_write_usd: number, session_id = 'S1') => ({
+    session_id, from_model: 'claude-fable-5-1', to_model, requested_model: to_model, source: 'command' as const, context_tokens: 200000,
+    prompt_cache_warm: false, cache_ttl: '5m' as const, estimated_cache_write_usd, pricing: 'catalog' as const,
+  })
+
+  test('a model switch brings the price the guard then asks about, and n/a for a model with no row', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    let model = 'claude-fable-5-1'
+    on('classic.PostModelSwitch', () => ({}))
+    const w = world(on, [], { model: () => model, live: { tokens: 200000 } })
+    await $.session.start(session)
+    await $.classic.PostModelSwitch(switched('claude-sonnet-5-6', 0.8))
+    expect(w.status.filter(Boolean)).toEqual([])
+    await $.classic.SessionStart(cold)
+    model = 'claude-opus-9'
+    await $.classic.PostModelSwitch(switched(model, 2))
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, price n/a · /clear starts without them')
+    await $.classic.PostModelSwitch(switched('claude-haiku-5-5', 0.1, 'S9'))
+    expect(w.status.at(-1)).toContain('price n/a')
+    model = 'claude-sonnet-5-6'
+    // Claude Code's figure is for five minutes here; the clock in force, and so the question, says an hour.
+    await $.classic.PostModelSwitch(switched(model, 0.5))
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $0.80 · /clear starts without them')
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/= \$0\.80/)
+  })
+
+  test('a switch to a model the Prices option sets is quoted at that row', { options: { prices: '{"sonnet-5-6": [0.1, 2, 10]}' } }, async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    on('classic.PostModelSwitch', () => ({}))
+    const w = world(on, [], { live: { tokens: 200000 } })
+    await $.session.start(session)
+    await $.classic.SessionStart(cold)
+    await $.classic.PostModelSwitch(switched('claude-sonnet-5-6', 0.8))
+    expect(w.status.at(-1)).toBe('the next message re-writes 200k tokens, about $0.40 · /clear starts without them')
+  })
+
+  test('a model switch while the saved ping is read cannot let the send pass as warm', async ($, on) => {
+    mock.clock(on, { now: START + 62 * MIN })
+    on('classic.PostModelSwitch', () => ({}))
+    const entered = latch(), release = latch()
+    let model = 'claude-fable-5-1', gated = false
+    const receipt = { at: START + 50 * MIN, responseAt: START, model, build: '1.2.3@test' }
+    const w = world(on, [], { version: { version: '1.2.3', builtAt: 'test' }, model: () => model, live: { tokens: 200000 },
+      store: new Map<string, unknown>([['warm:S1', receipt], ['deadline:S1', START + 5 * HOUR]]),
+      storeGate: async (op, key) => { if (gated && op === 'get' && key === 'deadline:S1') { entered.open(); await release.wait } } })
+    await $.session.start(session)
+    gated = true
+    const resuming = $.classic.SessionStart({ ...cold, seconds_since_last_response: 62 * 60 })
+    await entered.wait
+    // The old model's name is back by now; only the deadline is still being read.
+    await settle()
+    model = 'claude-sonnet-5-6'
+    await $.classic.PostModelSwitch(switched(model, 0.8))
+    release.open()
+    await resuming
+    expect((await $.prompt.submit(prompt('hi'))).drop).toMatch(/went cold/)
+    expect(w.entered).toEqual([])
+  })
+
+  test('the tokens and the price stay a pair when the session start reads another count', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 100000 } })
+    await $.classic.SessionStart(cold)
+    await $.session.start(session)
+    expect(w.status.at(-1)).toBe(NOTICE)
+  })
+
+  test('ending a conversation with a window open leaves no display timer running', async ($, on) => {
+    const clock = mock.clock(on, { now: START + 3 * HOUR })
+    const entered = latch(), release = latch()
+    let gated = false
+    const w = world(on, [], { store: new Map<string, unknown>([['deadline:S1', START + 5 * HOUR]]), live: { tokens: 200000 }, storeGate: async op => {
+      if (gated && op === 'delete') { entered.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    await $.classic.SessionStart(cold)
+    gated = true
+    const ending = $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    await entered.wait
+    await settle()
+    expect(w.status.at(-1)).not.toContain('re-writes')
+    const painted = w.status.length
+    await clock.advance(5 * MIN)
+    expect(w.status.length).toBe(painted)
+    release.open()
+    await ending
+  })
+
+  test('a compaction while a resend clears its stored refusal prints no price for it', async ($, on) => {
+    mock.clock(on, { now: 10 * HOUR })
+    const entered = latch(), release = latch()
+    const w = world(on, [], { store: new Map<string, unknown>([['acked:S1', 8 * HOUR]]), live: { tokens: 200000 }, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'acked:S1') { entered.open(); await release.wait }
+    } })
+    await $.session.start({ ...session, isInteractive: false })
+    await $.classic.SessionStart(cold)
+    const send = $.prompt.submit(prompt('hi'))
+    await entered.wait
+    await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    release.open()
+    expect((await send).drop).toBe(undefined)
+    expect(w.logs).toEqual([])
+  })
+
+  test('nothing is shown for a small context, a warm resume or a fresh start', async ($, on) => {
+    mock.clock(on, { now: START + 3 * HOUR })
+    const w = world(on, [], { live: { tokens: 20000 } })
+    await $.session.start(session)
+    for (const fields of [{ ...cold, context_tokens: 20000 }, { ...cold, prompt_cache_likely_expired: false }, { session_id: 'S1', source: 'startup' as const }]) {
+      await $.classic.SessionStart(fields)
+      expect(w.status.filter(Boolean)).toEqual([])
+    }
+    expect(w.logs).toEqual([])
+  })
+})
+
+describe('/cache-tax prune', () => {
+  const NOW = 1000 * HOUR
+  const WEEK = 168 * HOUR
+  const stale = NOW - WEEK - 1
+  const open = NOW + 90 * MIN
+  const receipt = { at: 1 }
+  const prune = run('cache-tax', 'prune')
+
+  test('removes the keys of windows that ended more than 168 hours ago, and nothing else', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const kept: Array<[string, unknown]> = [
+      ['acked:old', 123],
+      ['deadline:edge', NOW - WEEK], ['warm:edge', receipt],
+      ['deadline:recent', NOW - HOUR], ['every:recent', 5 * MIN],
+      ['deadline:open', open], ['warm:open', receipt],
+      ['deadline:odd', 'soon'], ['warm:orphan', receipt], ['every:orphan', 5 * MIN],
+      ['guard', 'warn'],
+    ]
+    const store = new Map<string, unknown>([
+      ['deadline:old', stale], ['every:old', 5 * MIN], ['warm:old', receipt],
+      ['deadline:older', 1], ...kept,
+    ])
+    world(on, [], { store })
+    await $.session.start(session)
+    expect((await $.command.run(prune)).text).toBe('removed 2 windows that ended more than 168 hours ago (keys deleted: 2 deadline, 1 ping period, 1 warm ping)')
+    expect([...store]).toEqual(kept)
+  })
+
+  test('a window renewed while the prune runs keeps all of its keys', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const held = latch(), release = latch()
+    const store = new Map<string, unknown>([['deadline:a', stale], ['deadline:b', stale], ['warm:b', receipt], ['every:b', MIN]])
+    world(on, [], { store, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'deadline:a') { held.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const pruning = $.command.run(prune)
+    await held.wait
+    const renewed: Array<[string, unknown]> = [['deadline:b', open], ['warm:b', { at: NOW }], ['every:b', 5 * MIN]]
+    for (const [key, value] of renewed) store.set(key, value)
+    release.open()
+    expect((await pruning).text).toContain('removed 1 window that')
+    expect([...store]).toEqual(renewed)
+  })
+
+  test('a window written again after its deadline was deleted keeps the keys beside it', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    // The renewal lands as the delete does, so the next thing the prune reads is the new window.
+    class Renewing extends Map<string, unknown> {
+      override delete(key: string) {
+        const had = super.delete(key)
+        if (key === 'deadline:a') this.set(key, open)
+        return had
+      }
+    }
+    const store = new Renewing([['deadline:a', stale], ['every:a', 5 * MIN], ['warm:a', receipt]])
+    world(on, [], { store })
+    await $.session.start(session)
+    await $.command.run(prune)
+    expect(store.get('deadline:a')).toBe(open)
+    expect(store.get('every:a')).toBe(5 * MIN)
+    expect(store.get('warm:a')).toEqual(receipt)
+  })
+
+  test('a conversation resumed into while the prune reads its deadline is left alone', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const held = latch(), release = latch()
+    let sid = 'S1'
+    const store = new Map<string, unknown>([['deadline:S2', stale], ['warm:S2', receipt]])
+    world(on, [], { store, sid: () => sid, storeGate: async (op, key) => {
+      if (op === 'get' && key === 'deadline:S2') { held.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const pruning = $.command.run(prune)
+    await held.wait
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+    release.open()
+    expect((await pruning).text).toBe('no keys were removed for windows that ended more than 168 hours ago')
+    expect([...store]).toEqual([['deadline:S2', stale], ['warm:S2', receipt]])
+  })
+
+  for (const kind of ['deadline', 'every', 'warm'] as const) {
+    test(`/keepwarm does not wait on the prune's delete of the ${kind} key`, async ($, on) => {
+      mock.clock(on, { now: NOW })
+      const held = latch(), release = latch()
+      let sid = 'S1', first = true
+      const store = new Map<string, unknown>([['deadline:S2', stale], ['every:S2', 5 * MIN], ['warm:S2', receipt]])
+      world(on, [], { store, sid: () => sid, storeGate: async (op, key) => {
+        if (first && op === 'delete' && key === `${kind}:S2`) { first = false; held.open(); await release.wait }
+      } })
+      await $.session.start(session)
+      const pruning = $.command.run(prune)
+      await held.wait
+      await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+      sid = 'S2'
+      await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+      // Queued behind the prune's delete of the same key, this would never come back.
+      expect((await $.command.run(run('keepwarm', 'off'))).text).toBe('keepwarm is off')
+      release.open()
+      await pruning
+    })
+  }
+
+  test('a window written while its ping period is being deleted keeps its warm-ping record', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const held = latch(), release = latch()
+    const store = new Map<string, unknown>([['deadline:a', stale], ['every:a', 5 * MIN], ['warm:a', receipt]])
+    world(on, [], { store, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'every:a') { held.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const pruning = $.command.run(prune)
+    await held.wait
+    store.set('deadline:a', open)
+    store.set('warm:a', { at: NOW })
+    release.open()
+    await pruning
+    expect([...store.keys()].sort()).toEqual(['deadline:a', 'warm:a'])
+    expect(store.get('warm:a')).toEqual({ at: NOW })
+  })
+
+  test('a window the current session is still writing keeps its ping period', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const held = latch(), release = latch(), writing = latch(), written = latch()
+    let sid = 'S1'
+    const store = new Map<string, unknown>([['deadline:S2', stale], ['every:S2', 5 * MIN]])
+    world(on, [], { store, sid: () => sid, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'deadline:S2') { held.open(); await release.wait }
+      if (op === 'set' && key === 'deadline:S2') { writing.open(); await written.wait }
+    } })
+    await $.session.start(session)
+    const pruning = $.command.run(prune)
+    await held.wait
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+    // The period lands first, so the prune finds no deadline yet beside a period that is new.
+    const arming = $.command.run(run('keepwarm', '2h every 2m'))
+    await writing.wait
+    release.open()
+    await pruning
+    written.open()
+    await arming
+    expect(store.get('every:S2')).toBe(2 * MIN)
+    expect(store.get('deadline:S2')).toBe(NOW + 2 * HOUR)
+  })
+
+  test('a conversation still being ended is left alone', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const held = latch(), release = latch()
+    let sid = 'S1'
+    const store = new Map<string, unknown>([['deadline:S2', stale]])
+    world(on, [], { store, sid: () => sid, storeGate: async (op, key) => {
+      if (op === 'get' && key === 'deadline:S2') { held.open(); await release.wait }
+    } })
+    await $.session.start(session)
+    const pruning = $.command.run(prune)
+    await held.wait
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+    await $.session.end({ reason: 'resume', sessionId: 'S2', resume: { id: 'S2' } })
+    // Another process arms it again while the prune still holds the old answer.
+    store.set('deadline:S2', open)
+    release.open()
+    await pruning
+    expect(store.get('deadline:S2')).toBe(open)
+  })
+
+  test('a conversation left with a write still out keeps what that write belongs to', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const writing = latch(), written = latch()
+    let sid = 'S1'
+    const store = new Map<string, unknown>([['deadline:S2', stale]])
+    world(on, [], { store, sid: () => sid, storeGate: async (op, key) => {
+      if (op === 'set' && key === 'deadline:S2') { writing.open(); await written.wait }
+    } })
+    await $.session.start(session)
+    await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+    sid = 'S2'
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S2' })
+    store.set('deadline:S2', stale)
+    const arming = $.command.run(run('keepwarm', '2h every 2m'))
+    await writing.wait
+    sid = 'S3'
+    await $.session.start(session)
+    expect((await $.command.run(prune)).text).toBe('no keys were removed for windows that ended more than 168 hours ago')
+    written.open()
+    await arming
+    expect(store.get('every:S2')).toBe(2 * MIN)
+  })
+
+  test('a failed delete keeps that window\'s other keys and goes on to the next', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const store = new Map<string, unknown>([['deadline:a', stale], ['warm:a', receipt], ['deadline:b', stale], ['warm:b', receipt]])
+    world(on, [], { store, storeGate: async (op, key) => {
+      if (op === 'delete' && key === 'deadline:a') throw new Error('store unavailable')
+    } })
+    await $.session.start(session)
+    expect((await $.command.run(prune)).text).toBe('removed 1 window that ended more than 168 hours ago (keys deleted: 1 deadline, 0 ping period, 1 warm ping). The store failed on 1 window, so some old keys may be left')
+    expect([...store.keys()]).toEqual(['deadline:a', 'warm:a'])
+  })
+
+  test('removes nothing when the store cannot be listed', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const store = new Map<string, unknown>([['deadline:a', stale]])
+    world(on, [], { store, keysGate: async () => { throw new Error('store unavailable') } })
+    await $.session.start(session)
+    expect((await $.command.run(prune)).text).toBe('prune could not list the stored keys, so nothing was removed')
+    expect(store.has('deadline:a')).toBe(true)
+  })
+
+  test('removes nothing when given another word', async ($, on) => {
+    mock.clock(on, { now: NOW })
+    const store = new Map<string, unknown>([['deadline:a', stale]])
+    world(on, [], { store })
+    await $.session.start(session)
+    expect((await $.command.run(run('cache-tax', 'prune all'))).text).toBe('/cache-tax prune takes no other words; nothing was removed')
+    expect(store.has('deadline:a')).toBe(true)
+  })
+})
+
+describe('the estimate in the arming reply', () => {
+  const OPUS = 'claude-opus-5'
+  // $0.10 to read and $2.00 to write again, so the default budget for a break is $1.00.
+  const small = (model = OPUS, tokens = 200000) => turn({ usage: usage({ model, input_tokens: 0, cache_read_input_tokens: tokens, cache_creation_input_tokens: 0 }) })
+  // A ping that bills its cache read alone, so receipts and the bare read rate agree.
+  const read: ForkAnswer = { read: 200000, write: 0, input: 0, out: 0 }
+  const arm = async ($: Engine, args: string) => (await $.command.run(run('keepwarm', args))).text ?? ''
+  // Holds the next write of the window's deadline, and says when that write has begun.
+  const heldWrite = () => {
+    let next: { entered: ReturnType<typeof latch>; release: ReturnType<typeof latch> } | null = null
+    return {
+      gate: async (op: 'get' | 'set' | 'delete', key: string) => {
+        if (!next || op !== 'set' || key !== 'deadline:S1') return
+        const { entered, release } = next
+        next = null
+        entered.open()
+        await release.wait
+      },
+      hold: () => {
+        const entered = latch(), release = latch()
+        next = { entered, release }
+        return { entered: entered.wait, release: () => release.open() }
+      },
+    }
+  }
+  const coldPaid = () => turn({ usage: usage({ model: OPUS, input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 }) })
+
+  test('every ping due fits: the reply names the limit, and those pings go out', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; the idle spending limit allows all 7 pings.\nEstimated $0.80 (7 pings + warm turn) instead of $2.00 (cold write), saving $1.20')
+    await clock.advance(6 * HOUR)
+    expect(w.forks.length).toBe(7)
+  })
+
+  test('part way into a break it counts from the last request', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(20).fill(warm))
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    await clock.advance(20 * MIN)
+    expect(await arm($, '5h30m')).toMatch(/allows all 6 pings\.\nEstimated \$0\.35 \(6 pings \+ warm turn\) instead of \$4\.01 \(cold write\), saving \$3\.66$/)
+    await clock.advance(6 * HOUR)
+    expect(w.forks.length).toBe(6)
+  })
+
+  test('the limit ends a long window early: when, that the cache is cold after, and what the end of the window costs', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    const text = await arm($, '24h')
+    const cold = fmtClockTime(START + 8.5 * HOUR, START)
+    expect(text).toBe('keepwarm on for 24h00m, a ping 50m after each idle stretch keeps the cache read, not re-written.\n' +
+      `The idle spending limit allows 9 of 28 pings, so the cache is cold after 8h30m, at ${cold}. Back just before that: estimated $1.00 (9 pings + warm turn) instead of $2.00 (cold write), saving $1.00. ` +
+      'At the end of the window: $2.90 (9 pings + cold write), costing $0.90 more')
+    await clock.advance(8.5 * HOUR - 1)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/^State: warm/m)
+    await clock.advance(1)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/^State: COLD/m)
+    await clock.advance(24 * HOUR)
+    expect(w.forks.length).toBe(9)
+  })
+
+  test('a limit that stops only the last ping leaves the cache warm to the end of the window', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    // The ninth ping goes out at 7h30m and holds until 8h30m; the tenth would be due at 8h20m.
+    expect(await arm($, '8h25m')).toMatch(/; the idle spending limit allows 9 of 10 pings, enough to keep the cache warm until the window ends\.\nEstimated \$1\.00 \(9 pings \+ warm turn\) instead of \$2\.00/)
+    await clock.advance(8 * HOUR + 24 * MIN)
+    expect(w.forks.length).toBe(9)
+    expect((await $.command.run(run('cache-tax', ''))).text).toMatch(/^State: warm/m)
+  })
+
+  test('counts what this break already spent, and says so when its budget is used up', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await arm($, '6h')
+    await clock.advance(5 * HOUR)
+    expect(w.forks.length).toBe(6)
+    expect(await arm($, '24h')).toMatch(/\nThe idle spending limit allows 3 of 28 pings, so the cache is cold after 3h30m, at /)
+    // The ninth ping went out at 7h30m; at 8h25m the tenth has been skipped and the cache has five minutes left.
+    await clock.advance(3 * HOUR + 25 * MIN)
+    expect(w.forks.length).toBe(9)
+    // What the next turn's budget allows is not forecast: that turn settles the window it runs in.
+    const spent = ', a ping 50m after each idle stretch keeps the cache read, not re-written.\nThis break has reached the idle spending limit, so no ping goes out until your next turn, which starts a new budget'
+    expect(await arm($, '6h')).toBe(`keepwarm on for 6h00m${spent}`)
+    expect(await arm($, '24h')).toBe(`keepwarm on for 24h00m${spent}`)
+    await clock.advance(4 * MIN)
+    expect(w.forks.length).toBe(9)
+    await $.turn.complete(small())
+    await clock.advance(23 * HOUR)
+    expect(w.forks.length).toBe(18)
+  })
+
+  test('a cold cache gets no figure, and the count is there once the next turn is in', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await clock.advance(2 * HOUR)
+    expect(await arm($, '24h')).toBe('keepwarm on for 24h00m. The cache is cold now, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit')
+    await $.turn.complete(small())
+    expect(await arm($, '24h')).toMatch(/\nThe idle spending limit allows 9 of 28 pings, so the cache is cold after 8h30m, at /)
+    await clock.advance(24 * HOUR)
+    expect(w.forks.length).toBe(9)
+  })
+
+  // The first of the two cases found in the review of #118.
+  test('a window the cache outlives by itself costs extra, and one it does not saves', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [read, read], { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    expect(await arm($, '55m')).toMatch(/; the idle spending limit allows the one ping\.\nCosts about \$0\.10 extra \(1 ping\): the cache would still be warm at the end of the window without keepwarm$/)
+    // At one hour to the second the cache is cold.
+    expect(await arm($, '1h')).toMatch(/\nEstimated \$0\.20 \(1 ping \+ warm turn\) instead of \$2\.00 \(cold write\), saving \$1\.80$/)
+    await clock.advance(30 * MIN)
+    expect(await arm($, '25m')).toMatch(/\nCosts about \$0\.10 extra/)
+    expect(await arm($, '35m')).toMatch(/saving \$1\.80$/)
+    await clock.advance(2 * HOUR)
+    expect(w.forks.length).toBe(1)
+  })
+
+  test('the reported expiry decides whether the cache outlives the window', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { model: OPUS, live: { tokens: 200000 }, promptCache: { isWarm: true, ttl: '1h', expiresAt: START + 53 * MIN } })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    expect(await arm($, '52m')).toMatch(/\nCosts about \$0\.10 extra/)
+    expect(await arm($, '53m')).toMatch(/\nEstimated .* saving \$1\.80$/)
+  })
+
+  // The second of the two cases.
+  test('gives no figure while Claude Code reports nothing cached, and keeps the general warning', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { model: OPUS, live: { tokens: 200000 }, promptCache: { isWarm: false, ttl: '1h' } })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(/after the next turn; pings may stop sooner at the idle spending limit$/)
+    expect(await arm($, 'always')).toMatch(/after the next turn; pings may stop sooner at the idle spending limit$/)
+  })
+
+  test('gives no figure without a context size, a price row or a ping to send', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [])
+    await $.session.start(session)
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    await $.turn.complete(turn())
+    expect(await arm($, '30m')).toMatch(/the window ends before a ping is due; use a longer window or a shorter every period$/)
+    await $.turn.complete(small('claude-unlisted-9'))
+    // Without a price the limit has nothing to compare and stops nothing.
+    expect(await arm($, '6h')).toMatch(/not re-written$/)
+  })
+
+  test('with the limit off it is not mentioned, and pings that cost more than the cold write say so', { options: { pingFloor: 0 } }, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    expect(await arm($, '24h')).toMatch(/not re-written\.\nEstimated \$2\.90 \(28 pings \+ warm turn\) instead of \$2\.00 \(cold write\), costing \$0\.90 more$/)
+    await clock.advance(24 * HOUR)
+    expect(w.forks.length).toBe(28)
+  })
+
+  test('a budget smaller than one ping says every ping would be skipped', { options: { pingFloor: 100 } }, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(5).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    // With no receipt to judge by, the first ping goes out.
+    expect(await arm($, '6h')).toMatch(/\nThe idle spending limit allows 1 of 7 pings, so the cache is cold after 1h50m, at /)
+    await clock.advance(51 * MIN)
+    expect(w.forks.length).toBe(1)
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(/\.\nEvery ping would be skipped: one, estimated at \$0\.10, already reaches the idle spending limit$/)
+    await clock.advance(6 * HOUR)
+    expect(w.forks.length).toBe(1)
+  })
+
+  test('the amounts shown add up, though each is rounded, and stay readable under a cent', async ($, on) => {
+    mock.clock(on, { now: START })
+    let model = 'claude-fable-5-2'
+    world(on, [], { model: () => model })
+    await $.session.start(session)
+    // $0.1062 against $0.944 differ by $0.8378, which alone would round to $0.84.
+    await $.turn.complete(small(model, 59000))
+    expect(await arm($, '7h')).toMatch(/\nEstimated \$0\.11 \(8 pings \+ warm turn\) instead of \$0\.94 \(cold write\), saving \$0\.83$/)
+    model = 'claude-haiku-5-5'
+    await $.turn.complete(small(model, 50000))
+    expect(await arm($, '6h')).toMatch(/\nEstimated \$0\.0040 \(7 pings \+ warm turn\) instead of \$0\.0100 \(cold write\), saving \$0\.0060$/)
+  })
+
+  test('/keepwarm always gives it for this session, and a time gives it for its own window', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [])
+    await $.session.start(session)
+    await $.turn.complete(turn())
+    expect(await arm($, 'always')).toMatch(/for good; in this session the idle spending limit allows all 7 pings\.\nEstimated \$0\.40 \(7 pings \+ warm turn\) instead of \$4\.01/)
+    await arm($, 'off')
+    const until = START - START % MIN + 6 * HOUR
+    expect(await arm($, fmtClockTime(until, START))).toMatch(/^keepwarm on until .*; the idle spending limit allows all 7 pings\.\nEstimated \$0\.40 \(7 pings/)
+  })
+
+  // Why nothing is counted from a turn that has not happened: these are the windows that turn leaves.
+  test('with always on, the window typed is counted from now; cold, the next turn opens always\'s window in its place', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await arm($, 'always')
+    // With nothing else sent, the window typed is the one that runs.
+    expect(await arm($, '2h')).toBe('keepwarm on for 2h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; the idle spending limit allows all 2 pings. ' +
+      'Always is on, so your next turn makes it at least 6h00m at one ping per 50m.\nEstimated $0.30 (2 pings + warm turn) instead of $2.00 (cold write), saving $1.70')
+    await clock.advance(3 * HOUR)
+    expect(w.forks.length).toBe(2)
+    expect(await arm($, '2h')).toBe('keepwarm on for 2h00m. The cache is cold now, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit. ' +
+      'Always is on, so your next turn makes it at least 6h00m at one ping per 50m')
+    // Seven pings go out after that turn, where the window typed had room for two.
+    await $.turn.complete(small())
+    await clock.advance(7 * HOUR)
+    expect(w.forks.length).toBe(9)
+  })
+
+  test('a cold send that Auto keepwarm stretches the window after gets no figure', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await clock.advance(2 * HOUR)
+    expect(await arm($, '2h')).toBe('keepwarm on for 2h00m. The cache is cold now, so the first ping comes 50m after the next turn; pings may stop sooner at the idle spending limit')
+    // The turn pays the cold write and the window is then three hours: three pings where the one typed had room for two.
+    await $.turn.complete(coldPaid())
+    await clock.advance(4 * HOUR)
+    expect(w.forks.length).toBe(3)
+  })
+
+  test('gives no figure once the model is not the last turn\'s, or cannot be read', async ($, on) => {
+    mock.clock(on, { now: START })
+    let model = OPUS
+    let fails = false
+    world(on, [], { model: () => { if (fails) throw new Error('no model'); return model } })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    const figures = /allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\) instead of \$2\.00 \(cold write\), saving \$1\.20$/
+    const none = 'keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit'
+    expect(await arm($, '6h')).toMatch(figures)
+    // Another spelling of the same model is the same price row.
+    model = 'claude-opus-5-20261101'
+    expect(await arm($, '6h')).toMatch(figures)
+    // The same model on an endpoint billed above list is not.
+    model = 'us.anthropic.claude-opus-5-v1:0'
+    expect(await arm($, '6h')).toBe(none)
+    // After /model, a ping finds no cache written for the new model, and the old one's prices describe nothing.
+    model = 'claude-fable-5-1'
+    expect(await arm($, '6h')).toBe(none)
+    expect(await arm($, 'always')).toBe('keepwarm always on: every session is armed for up to 6h00m after its last turn; /keepwarm off turns it off for good; pings may stop sooner at the idle spending limit')
+    await arm($, 'off')
+    model = OPUS
+    expect(await arm($, '6h')).toMatch(figures)
+    // A lookup that names no model, or fails, confirms nothing.
+    model = ''
+    expect(await arm($, '6h')).toBe(none)
+    model = OPUS
+    fails = true
+    expect(await arm($, '6h')).toBe(none)
+  })
+
+  test('a model that was only looked up, at a send then declined, is not the one the cache was written on', async ($, on) => {
+    mock.clock(on, { now: START })
+    let model = OPUS
+    world(on, [], { model: () => model })
+    answering(on, "Don't send")
+    await $.session.start(session)
+    await $.turn.complete(small())
+    // Fable 5.1 is selected and looked up for the test question, and no request goes out on it.
+    model = 'claude-fable-5-1'
+    await $.command.run(run('cache-tax', 'guard test'))
+    expect((await $.prompt.submit(prompt('one'))).drop).toBe('cache-tax test: not sent.')
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    // Back on the cache's model, the figures still wait for a price that is that model's: the one held is Fable's.
+    model = OPUS
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+  })
+
+  test('a turn still running gets no figure: its end settles the window, the clock and the budget', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS, steps: [usage({ model: OPUS, input_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 200000 })] })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await clock.advance(2 * HOUR)
+    // The first request of a turn on the cold cache has been answered, and the turn has not ended.
+    for await (const c of $.turn.step({ turnId: 'running', index: 0, model: OPUS, messageCount: 3 })) void c
+    expect(await arm($, '2h')).toBe('keepwarm on for 2h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    // Its end pays the cold write and Auto keepwarm opens three hours: three pings where the window typed had room for two.
+    await $.turn.complete(coldPaid())
+    await clock.advance(4 * HOUR)
+    expect(w.forks.length).toBe(3)
+  })
+
+  test('a turn whose usage read is still out gets no figure: the lifetime it brings can leave no ping to send', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    let hold = false
+    let report: PromptCacheFixture = { isWarm: true, ttl: '1h', expiresAt: START + HOUR }
+    const w = world(on, Array(10).fill(read), { model: OPUS, promptCache: () => report, usageGate: async () => {
+      if (!hold) return
+      hold = false
+      entered.open()
+      await release.wait
+    } })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    hold = true
+    const ending = $.turn.complete(small())
+    await entered.wait
+    // The turn has ended and its report is not in: it names five minutes, which no 50-minute period holds.
+    report = { isWarm: true, ttl: '5m', expiresAt: START + 5 * MIN }
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    release.open()
+    await ending
+    await clock.advance(6 * HOUR)
+    expect(w.forks.length).toBe(0)
+  })
+
+  test('a compaction still running gets no figure', async ($, on) => {
+    mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    world(on, [], { model: OPUS, compactGate: async () => { entered.open(); await release.wait } })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    const compacting = $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+    await entered.wait
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    release.open()
+    await compacting
+  })
+
+  test('a /model switch to the same model under another context option voids the figures until the next turn', async ($, on) => {
+    mock.clock(on, { now: START })
+    let model = OPUS
+    on('classic.PostModelSwitch', () => ({}))
+    world(on, [], { model: () => model })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    const figures = /allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/
+    expect(await arm($, '6h')).toMatch(figures)
+    // The same price row, and a cache of its own: Claude Code says so in the switch.
+    model = `${OPUS}[1m]`
+    await $.classic.PostModelSwitch({
+      session_id: 'S1', from_model: OPUS, to_model: model, requested_model: model, source: 'command', context_tokens: 200000,
+      prompt_cache_warm: false, cache_ttl: '1h', estimated_cache_write_usd: 2, pricing: 'catalog',
+    })
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    for await (const c of $.turn.step({ turnId: 'after', index: 0, model: OPUS, messageCount: 3 })) void c
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(figures)
+  })
+
+  test('after a switch away and back, a warm ping brings no figures back: a turn sent after the switch does', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    on('classic.PostModelSwitch', () => ({}))
+    const w = world(on, Array(10).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await arm($, '6h')
+    const to = (from_model: string, to_model: string) => $.classic.PostModelSwitch({
+      session_id: 'S1', from_model, to_model, requested_model: to_model, source: 'command', context_tokens: 200000,
+      prompt_cache_warm: to_model === OPUS, cache_ttl: '1h', estimated_cache_write_usd: 2, pricing: 'catalog',
+    })
+    await to(OPUS, 'claude-fable-5-1')
+    await to('claude-fable-5-1', OPUS)
+    const none = 'keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit'
+    expect(await arm($, '6h')).toBe(none)
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    expect(await arm($, '6h')).toBe(none)
+    for await (const c of $.turn.step({ turnId: 'after', index: 0, model: OPUS, messageCount: 3 })) void c
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+  })
+
+  test('a turn already running when the model is switched is no evidence for the model switched to', async ($, on) => {
+    mock.clock(on, { now: START })
+    let model = OPUS
+    on('classic.PostModelSwitch', () => ({}))
+    world(on, [], { model: () => model, steps: [usage({ model: OPUS, input_tokens: 0, cache_read_input_tokens: 200000, cache_creation_input_tokens: 0 })] })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    for await (const c of $.turn.step({ turnId: 'running', index: 0, model: OPUS, messageCount: 3 })) void c
+    model = `${OPUS}[1m]`
+    await $.classic.PostModelSwitch({
+      session_id: 'S1', from_model: OPUS, to_model: model, requested_model: model, source: 'command', context_tokens: 200000,
+      prompt_cache_warm: false, cache_ttl: '1h', estimated_cache_write_usd: 2, pricing: 'catalog',
+    })
+    // The turn ends on the model it ran on, which shares a price row with the one now selected.
+    await $.turn.complete(small())
+    const none = 'keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit'
+    expect(await arm($, '6h')).toBe(none)
+    // A turn sent after the switch is.
+    for await (const c of $.turn.step({ turnId: 'after', index: 0, model: OPUS, messageCount: 5 })) void c
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+  })
+
+  test('a ping sent before a /model switch and answered warm after it is no evidence for the model switched to', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const landed = latch()
+    let release = () => {}
+    let model = OPUS
+    on('classic.PostModelSwitch', () => ({}))
+    const w = world(on, Array(10).fill(read), {
+      model: () => model, store: new Map(),
+      gate: async () => { if (w.forks.length === 1) await new Promise<void>(resolve => { release = resolve }) },
+      storeGate: async (op, key) => { if (op === 'set' && key === 'warm:S1') landed.open() },
+    })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await arm($, '6h')
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    model = `${OPUS}[1m]`
+    await $.classic.PostModelSwitch({
+      session_id: 'S1', from_model: OPUS, to_model: model, requested_model: model, source: 'command', context_tokens: 200000,
+      prompt_cache_warm: false, cache_ttl: '1h', estimated_cache_write_usd: 2, pricing: 'catalog',
+    })
+    release()
+    await landed.wait
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+  })
+
+  test('a turn whose end finishes while a later turn is running leaves no figure until that one has ended', async ($, on) => {
+    mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    let hold = false
+    world(on, [], { model: OPUS, steps: [usage({ model: OPUS, input_tokens: 0, cache_read_input_tokens: 200000, cache_creation_input_tokens: 0 })], usageGate: async () => {
+      if (!hold) return
+      hold = false
+      entered.open()
+      await release.wait
+    } })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    hold = true
+    const ending = $.turn.complete(small())
+    await entered.wait
+    // The next turn's first request goes out while the earlier turn's end is still being read in.
+    for await (const c of $.turn.step({ turnId: 'later', index: 0, model: OPUS, messageCount: 5 })) void c
+    release.open()
+    await ending
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+  })
+
+  describe('a turn that has not ended and been read in whole', () => {
+    const none = 'keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit'
+    const figures = /allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/
+    const request = async ($: Engine, turnId: string) => {
+      for await (const c of $.turn.step({ turnId, index: 0, model: OPUS, messageCount: 3 })) void c
+    }
+
+    test('a ping timer that fires while it runs settles nothing for it', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const w = world(on, Array(10).fill(read), { model: OPUS })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      await arm($, '6h')
+      await clock.advance(49 * MIN)
+      await request($, 'long')
+      // The timer wakes a minute later, finds a request one minute old and sets itself again.
+      await clock.advance(MIN)
+      expect(w.forks.length).toBe(0)
+      expect(await arm($, '6h')).toBe(none)
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toMatch(figures)
+    })
+
+    test('a ping timer that fires after a /model switch in it does not make it evidence for the model switched to', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let model = OPUS
+      on('classic.PostModelSwitch', () => ({}))
+      const w = world(on, Array(10).fill(read), { model: () => model })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      await arm($, '6h')
+      await clock.advance(49 * MIN)
+      await request($, 'long')
+      model = `${OPUS}[1m]`
+      await $.classic.PostModelSwitch({
+        session_id: 'S1', from_model: OPUS, to_model: model, requested_model: model, source: 'command', context_tokens: 200000,
+        prompt_cache_warm: false, cache_ttl: '1h', estimated_cache_write_usd: 2, pricing: 'catalog',
+      })
+      await clock.advance(MIN)
+      expect(w.forks.length).toBe(0)
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toBe(none)
+      await request($, 'after')
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toMatch(figures)
+    })
+
+    test('one whose usage read fails settles nothing', async ($, on) => {
+      mock.clock(on, { now: START })
+      let down = false
+      world(on, [], { model: OPUS, usageGate: async () => { if (down) throw new Error('usage down') } })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      down = true
+      await Promise.resolve($.turn.complete(small(OPUS, 400000))).catch(() => undefined)
+      down = false
+      expect(await arm($, '6h')).toBe(none)
+      await $.turn.complete(small(OPUS, 400000))
+      expect(await arm($, '6h')).toMatch(/Estimated \$1\.60 \(7 pings \+ warm turn\) instead of \$4\.00 \(cold write\)/)
+    })
+
+    test('one whose usage read fails is not mended by a ping timer that fires after it', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let down = false
+      const w = world(on, Array(10).fill(read), { model: OPUS, usageGate: async () => { if (down) throw new Error('usage down') } })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      await arm($, '6h')
+      await clock.advance(49 * MIN)
+      // The turn doubled the context, and the read that would say so fails: the state still holds 200k tokens.
+      down = true
+      await request($, 'grown')
+      await Promise.resolve($.turn.complete(small(OPUS, 400000))).catch(() => undefined)
+      down = false
+      // The timer set before that turn wakes, finds a request one minute old and sets itself again.
+      await clock.advance(MIN)
+      expect(w.forks.length).toBe(0)
+      expect(await arm($, '6h')).toBe(none)
+      // Nor by a turn that is aborted before it sends anything: it has no usage to read in.
+      await $.turn.complete(turn({ usage: undefined, reason: 'error', isAborted: true }))
+      expect(await arm($, '6h')).toBe(none)
+      await request($, 'whole')
+      await $.turn.complete(small(OPUS, 400000))
+      expect(await arm($, '6h')).toMatch(/Estimated \$1\.60 \(7 pings \+ warm turn\) instead of \$4\.00 \(cold write\)/)
+    })
+
+    test('a prompt on its way to one is not settled by a ping that goes out before its first request', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const w = world(on, Array(10).fill(read), { model: OPUS })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      await arm($, '6h')
+      await clock.advance(49 * MIN)
+      expect((await $.prompt.submit(prompt('next'))).drop).toBe(undefined)
+      await clock.advance(MIN)
+      expect(w.forks.length).toBe(1)
+      expect(await arm($, '6h')).toBe(none)
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toMatch(figures)
+    })
+
+    test('one read in while an earlier turn\'s end is still out settles nothing, and neither does the earlier one', async ($, on) => {
+      mock.clock(on, { now: START })
+      const entered = latch(), release = latch()
+      let hold = false
+      world(on, [], { model: OPUS, usageGate: async () => {
+        if (!hold) return
+        hold = false
+        entered.open()
+        await release.wait
+      } })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      hold = true
+      const earlier = $.turn.complete(small())
+      await entered.wait
+      // The next turn runs and ends, all of it read in, while the earlier turn's usage read is still out.
+      await request($, 'later')
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toBe(none)
+      release.open()
+      await earlier
+      expect(await arm($, '6h')).toBe(none)
+      await request($, 'next')
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toMatch(figures)
+    })
+
+    test('one that ends while a ping is still out settles nothing', async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      // The ping never comes back in this test.
+      const w = world(on, [read], { model: OPUS, gate: () => new Promise<void>(() => {}) })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      await arm($, '6h')
+      await clock.advance(50 * MIN)
+      expect(w.forks.length).toBe(1)
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toBe(none)
+    })
+
+    test('a prompt on its way to one gets no figure until it has ended', async ($, on) => {
+      mock.clock(on, { now: START })
+      world(on, [], { model: OPUS })
+      await $.session.start(session)
+      await $.turn.complete(small())
+      expect((await $.prompt.submit(prompt('next'))).drop).toBe(undefined)
+      expect(await arm($, '6h')).toBe(none)
+      await $.turn.complete(small())
+      expect(await arm($, '6h')).toMatch(figures)
+    })
+  })
+
+  test('a session opened again gets no figure until a turn here names the model its cache is on', async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { model: OPUS })
+    await $.session.start(session)
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S1', seconds_since_last_response: 60, context_tokens: 200000 })
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    await $.turn.complete(small())
+    expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+    // The session is seated again: its figures are read afresh, and nothing has settled since.
+    await $.session.start(session)
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+  })
+
+  test('resume fields leave the state open', () => {
+    const s = freshState()
+    s.settled = s.epoch
+    seedFromResume(s, { source: 'resume', seconds_since_last_response: 60, context_tokens: 200000 }, START)
+    expect(s.settled).not.toBe(s.epoch)
+    s.settled = s.epoch
+    resetForClear(s)
+    expect(s.settled).not.toBe(s.epoch)
+  })
+
+  test('a /keepwarm always whose window a failed ping stops, while the switch is still being stored, gives no figure', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const storing = latch(), stopped = latch(), release = latch()
+    let hold = false
+    const w = world(on, [{ isAnswered: false, reason: 'api-error', status: 400, error: 'invalid_request', usage: noTokens }], {
+      model: OPUS, store: new Map(),
+      storeGate: async (op, key) => {
+        if (!hold) return
+        if (op === 'set' && key === 'always') { storing.open(); await release.wait }
+        if (op === 'delete' && key === 'deadline:S1') stopped.open()
+      },
+    })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    hold = true
+    const reply = arm($, 'always')
+    await storing.wait
+    // The window is open, and its first ping fails while the switch is still being written.
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    await stopped.wait
+    release.open()
+    expect(await reply).toBe('keepwarm always on: every session is armed for up to 6h00m after its last turn; /keepwarm off turns it off for good; pings may stop sooner at the idle spending limit')
+  })
+
+  test('a /model that lands while the window is being stored leaves no figure', async ($, on) => {
+    mock.clock(on, { now: START })
+    const h = heldWrite()
+    on('classic.PostModelSwitch', () => ({}))
+    world(on, [], { model: OPUS, store: new Map(), storeGate: h.gate })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    const held = h.hold()
+    const reply = arm($, '6h')
+    await held.entered
+    // The model read for this reply was taken before the switch.
+    await $.classic.PostModelSwitch({
+      session_id: 'S1', from_model: OPUS, to_model: 'claude-fable-5-1', requested_model: 'claude-fable-5-1', source: 'command', context_tokens: 200000,
+      prompt_cache_warm: false, cache_ttl: '1h', estimated_cache_write_usd: 2, pricing: 'catalog',
+    })
+    held.release()
+    expect(await reply).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+  })
+
+  test('gives no figure while a ping is out, and counts again once it is back', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const landed = latch()
+    let release = () => {}
+    const w = world(on, Array(40).fill(read), {
+      model: OPUS, store: new Map(),
+      gate: async () => { if (w.forks.length === 1) await new Promise<void>(resolve => { release = resolve }) },
+      storeGate: async (op, key) => { if (op === 'set' && key === 'warm:S1') landed.open() },
+    })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await arm($, '6h')
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    release()
+    await landed.wait
+    expect(await arm($, '6h')).toMatch(/allows all 7 pings\.\nEstimated \$0\.80 \(7 pings \+ warm turn\)/)
+    await clock.advance(6 * HOUR)
+    expect(w.forks.length).toBe(8)
+  })
+
+  test('a cache with under a second left gets no ping, and no figure', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(40).fill(read), { model: OPUS })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    await clock.advance(HOUR - 500)
+    expect(await arm($, '6h')).toBe('keepwarm on for 6h00m, a ping 50m after each idle stretch keeps the cache read, not re-written; pings may stop sooner at the idle spending limit')
+    await clock.advance(6 * HOUR)
+    expect(w.forks.length).toBe(0)
+  })
+
+  test('a turn that ends while the window is being stored is in the figures: they are worked out after the last wait', async ($, on) => {
+    mock.clock(on, { now: START })
+    const h = heldWrite()
+    world(on, [], { model: OPUS, store: new Map(), storeGate: h.gate })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    const held = h.hold()
+    const reply = arm($, '6h')
+    await held.entered
+    await $.turn.complete(small(OPUS, 400000))
+    held.release()
+    expect(await reply).toMatch(/allows all 7 pings\.\nEstimated \$1\.60 \(7 pings \+ warm turn\) instead of \$4\.00 \(cold write\), saving \$2\.40$/)
+  })
+
+  test('an off while the window is being stored leaves no figures for a window that is not open', async ($, on) => {
+    mock.clock(on, { now: START })
+    const h = heldWrite()
+    world(on, [], { model: OPUS, store: new Map(), storeGate: h.gate })
+    await $.session.start(session)
+    await $.turn.complete(small())
+    for (const args of ['6h', 'always']) {
+      const held = h.hold()
+      const reply = arm($, args)
+      await held.entered
+      const off = arm($, 'off')
+      held.release()
+      expect(await reply).toBe('keepwarm was superseded by a newer command or conversation')
+      expect(await off).toMatch(/^keepwarm is off/)
+    }
+  })
+})
+
+describe('the row with keepwarm off', () => {
+  const ON = { options: { rowWhenOff: 'on' } }
+  const band = { plugin: 'cache-tax', component: 'AbovePrompt', props: bandProps } as const
+  const expiring = (ttl: '5m' | '1h', expiresAt: number): PromptCacheFixture => ({ isWarm: true, ttl, expiresAt })
+  const mount = async ($: Engine, surface: 'terminal' | 'desktop' = 'desktop') => {
+    const ui = await $.ui.mount({ ...band, surface })
+    return async () => (await ui.find({ type: 'Text', text: 'cache-tax' }))?.text?.trim()
+  }
+  const step = async ($: Engine, messageCount = 3) => {
+    for await (const c of $.turn.step({ turnId: 'next', index: 0, model: 'claude-fable-5-1', messageCount })) void c
+  }
+  const WARM = 'cache-tax · warm · keepwarm off'
+  const COLD = 'cache-tax · cold · keepwarm off'
+  const BARE = 'cache-tax · keepwarm off'
+
+  test('only "on" turns it on', () => {
+    expect(rowWhenOffFrom({ rowWhenOff: 'on' })).toBe(true)
+    for (const options of [undefined, {}, { rowWhenOff: 'off' }, { rowWhenOff: true }, { rowWhenOff: 'yes' }]) expect(rowWhenOffFrom(options)).toBe(false)
+  })
+
+  test('without the option there is no row while keepwarm is off, and no redraw at the lapse', async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [], { promptCache: expiring('1h', START + HOUR) })
+    await $.session.start({ ...session, surface: 'desktop' })
+    const row = await mount($)
+    expect(await row()).toBeUndefined()
+    await $.turn.complete(turn())
+    expect(await row()).toBeUndefined()
+    const drawn = w.drawn.renders
+    await clock.advance(2 * HOUR)
+    expect(w.drawn.renders).toBe(drawn)
+  })
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    test(`${surface}: says nothing of the cache before a report, then warm, cold to the millisecond, and warm after the next turn`, ON, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      let report: PromptCacheFixture | undefined
+      const w = world(on, [], { promptCache: () => report })
+      await $.session.start({ ...session, surface })
+      const row = await mount($, surface)
+      expect(await row()).toBe(BARE)
+      report = expiring('1h', START + HOUR)
+      await $.turn.complete(turn())
+      expect(await row()).toBe(WARM)
+      await clock.advance(HOUR - 1)
+      expect(await row()).toBe(WARM)
+      await clock.advance(1)
+      expect(await row()).toBe(COLD)
+      report = expiring('1h', START + 2 * HOUR)
+      await $.turn.complete(turn())
+      expect(await row()).toBe(WARM)
+      await clock.advance(HOUR)
+      expect(await row()).toBe(COLD)
+      expect(w.forks.length).toBe(0)
+      expect(w.logs).toEqual([])
+    })
+  }
+
+  test('a build that reports no cache gets no word on warm or cold', ON, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    world(on, [])
+    await $.session.start({ ...session, surface: 'desktop' })
+    const row = await mount($)
+    await $.turn.complete(turn())
+    expect(await row()).toBe(BARE)
+    await clock.advance(2 * HOUR)
+    expect(await row()).toBe(BARE)
+  })
+
+  test('follows the lifetime in force: five minutes, an hour from a later turn, and five minutes again', ON, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let report = expiring('5m', START + 5 * MIN)
+    const w = world(on, [], { promptCache: () => report })
+    await $.session.start({ ...session, surface: 'desktop' })
+    const row = await mount($)
+    await $.turn.complete(turn())
+    await clock.advance(3 * MIN)
+    // The second turn moves the lapse out: the one waited for at five minutes no longer says cold.
+    report = expiring('1h', START + 63 * MIN)
+    await $.turn.complete(turn())
+    await clock.advance(60 * MIN - 1)
+    expect(await row()).toBe(WARM)
+    await clock.advance(1)
+    expect(await row()).toBe(COLD)
+    report = expiring('1h', START + 123 * MIN)
+    await $.turn.complete(turn())
+    await clock.advance(10 * MIN)
+    // And the third pulls it in, from fifty minutes away to five.
+    report = expiring('5m', START + 78 * MIN)
+    await $.turn.complete(turn())
+    await clock.advance(5 * MIN - 1)
+    expect(await row()).toBe(WARM)
+    await clock.advance(1)
+    expect(await row()).toBe(COLD)
+    expect(w.forks.length).toBe(0)
+  })
+
+  test('counts from the last ping after the window it was sent in ends', ON, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, Array(4).fill(warm), { promptCache: expiring('1h', START + HOUR) })
+    await $.session.start({ ...session, surface: 'desktop' })
+    await $.turn.complete(turn())
+    const row = await mount($)
+    await $.command.run(run('keepwarm', '3h'))
+    expect(await row()).toMatch(/^cache-tax · warm · keepwarm 3h00m left/)
+    // Pings at 0:50, 1:40 and 2:30: the last one holds the cache until 3:30.
+    await clock.advance(3 * HOUR)
+    expect(w.forks.length).toBe(3)
+    expect(await row()).toBe(WARM)
+    await clock.advance(30 * MIN - 1)
+    expect(await row()).toBe(WARM)
+    await clock.advance(1)
+    expect(await row()).toBe(COLD)
+    expect(w.forks.length).toBe(3)
+  })
+
+  test('/keepwarm off leaves the row, and a new window takes it over with one lapse left behind', ON, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const w = world(on, [], { promptCache: expiring('1h', START + HOUR) })
+    await $.session.start({ ...session, surface: 'desktop' })
+    await $.turn.complete(turn())
+    const row = await mount($)
+    await $.command.run(run('keepwarm', '40m'))
+    await $.command.run(run('keepwarm', 'off'))
+    expect(await row()).toBe(WARM)
+    await $.command.run(run('keepwarm', '40m'))
+    expect(await row()).toMatch(/keepwarm 40m left/)
+    await clock.advance(HOUR)
+    expect(await row()).toBe(COLD)
+    expect(w.forks.length).toBe(0)
+  })
+
+  test('with always on, a window that ran out is off until the next turn', ON, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let expiresAt = START + HOUR
+    world(on, Array(3).fill(warm), { store: new Map<string, unknown>([['always', HOUR]]), promptCache: () => expiring('1h', expiresAt) })
+    await $.session.start({ ...session, surface: 'desktop' })
+    await $.turn.complete(turn())
+    const row = await mount($)
+    await clock.advance(HOUR)
+    expect(await row()).toBe('cache-tax · warm · keepwarm off until the next turn')
+    await clock.advance(HOUR)
+    expect(await row()).toBe('cache-tax · cold · keepwarm off until the next turn')
+    expiresAt = START + 3 * HOUR
+    await $.turn.complete(turn())
+    expect(await row()).toMatch(/^cache-tax · warm · keepwarm 1h00m left/)
+  })
+
+  test('a request that left nothing cached is cold at once', ON, async ($, on) => {
+    mock.clock(on, { now: START })
+    world(on, [], { promptCache: { isWarm: false, ttl: '1h' } })
+    await $.session.start({ ...session, surface: 'desktop' })
+    await $.turn.complete(turn())
+    expect(await (await mount($))()).toBe(COLD)
+  })
+
+  test('a request in a turn still running takes cold off the row, before its response', ON, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    let hold = false
+    world(on, [], { promptCache: expiring('1h', START + HOUR), steps: [usage()], stepGate: async () => {
+      if (!hold) return
+      hold = false
+      entered.open()
+      await release.wait
+    } })
+    await $.session.start({ ...session, surface: 'desktop' })
+    await $.turn.complete(turn())
+    const row = await mount($)
+    await clock.advance(2 * HOUR)
+    expect(await row()).toBe(COLD)
+    hold = true
+    const running = step($)
+    await entered.wait
+    // The clock counts from the request, as the card and the guard read it.
+    expect(await row()).toBe(WARM)
+    release.open()
+    await running
+    // The turn has not ended, so no newer report is in: the lifetime counts from its request.
+    await clock.advance(HOUR - 1)
+    expect(await row()).toBe(WARM)
+    await clock.advance(1)
+    expect(await row()).toBe(COLD)
+  })
+
+  test('a turn that has ended takes cold off the row while its usage read is still out', ON, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    let hold = false
+    let expires = START + HOUR
+    world(on, [], { promptCache: () => expiring('1h', expires), usageGate: async () => {
+      if (!hold) return
+      hold = false
+      entered.open()
+      await release.wait
+    } })
+    await $.session.start({ ...session, surface: 'desktop' })
+    await $.turn.complete(turn())
+    const row = await mount($)
+    await clock.advance(2 * HOUR)
+    expect(await row()).toBe(COLD)
+    expires = START + 3 * HOUR
+    hold = true
+    const ending = $.turn.complete(turn())
+    await entered.wait
+    expect(await row()).toBe(WARM)
+    release.open()
+    await ending
+    expect(await row()).toBe(WARM)
+  })
+
+  test('a ping still out when its window ends leaves the row to go cold at the lapse', ON, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    // The ping never comes back in this test.
+    const w = world(on, [warm], { promptCache: expiring('1h', START + HOUR), gate: () => new Promise<void>(() => {}) })
+    await $.session.start({ ...session, surface: 'desktop' })
+    await $.turn.complete(turn())
+    const row = await mount($)
+    await $.command.run(run('keepwarm', '55m'))
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    // Past its end the window is off on the row, and still held open for the ping that has not come back.
+    await clock.advance(6 * MIN)
+    expect(await row()).toBe(WARM)
+    await clock.advance(4 * MIN - 1)
+    expect(await row()).toBe(WARM)
+    await clock.advance(1)
+    expect(await row()).toBe(COLD)
+  })
+
+  test('a window that ends between two refreshes with a ping still out hands the row over at its end', ON, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    let expires = START + HOUR
+    // The ping never comes back in this test.
+    const w = world(on, [warm], { promptCache: () => expiring('1h', expires), gate: () => new Promise<void>(() => {}) })
+    await $.session.start({ ...session, surface: 'desktop' })
+    await $.turn.complete(turn())
+    const row = await mount($)
+    await $.command.run(run('keepwarm', '55m'))
+    // A turn half a minute in starts the minute refresh afresh, so the window's end falls between two of its ticks.
+    await clock.advance(30 * 1000)
+    expires = START + 55 * MIN + 10 * 1000
+    await $.turn.complete(turn())
+    await clock.advance(50 * MIN)
+    expect(w.forks.length).toBe(1)
+    // Five seconds past the window's end, five before the cache lapses, and twenty-five before the next refresh.
+    await clock.advance(4 * MIN + 35 * 1000)
+    expect(await row()).toBe(WARM)
+    await clock.advance(5 * 1000)
+    expect(await row()).toBe(COLD)
+  })
+
+  test('/keepwarm off with no window open leaves the lapse to the row while its store deletes are still out', ON, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    let hold = false
+    world(on, [], { store: new Map(), promptCache: expiring('1h', START + HOUR), storeGate: async (op, key) => {
+      if (!hold || op !== 'delete' || key !== 'deadline:S1') return
+      hold = false
+      entered.open()
+      await release.wait
+    } })
+    await $.session.start({ ...session, surface: 'desktop' })
+    await $.turn.complete(turn())
+    const row = await mount($)
+    expect(await row()).toBe(WARM)
+    hold = true
+    const off = $.command.run(run('keepwarm', 'off'))
+    await entered.wait
+    await clock.advance(HOUR)
+    expect(await row()).toBe(COLD)
+    release.open()
+    await off
+  })
+
+  test('/keepwarm off on an open window hands the row over before its store deletes are back', ON, async ($, on) => {
+    const clock = mock.clock(on, { now: START })
+    const entered = latch(), release = latch()
+    let hold = false
+    world(on, [], { store: new Map(), promptCache: expiring('5m', START + 5 * MIN), storeGate: async (op, key) => {
+      if (!hold || op !== 'delete' || key !== 'deadline:S1') return
+      hold = false
+      entered.open()
+      await release.wait
+    } })
+    await $.session.start({ ...session, surface: 'desktop' })
+    await $.turn.complete(turn())
+    const row = await mount($)
+    // Three hours of window over a cache that lasts five minutes: the redraw asked for is at the window's end.
+    await $.command.run(run('keepwarm', '3h'))
+    expect(await row()).toMatch(/^cache-tax · warm · keepwarm 3h00m left/)
+    hold = true
+    const off = $.command.run(run('keepwarm', 'off'))
+    await entered.wait
+    expect(await row()).toBe(WARM)
+    await clock.advance(5 * MIN)
+    expect(await row()).toBe(COLD)
+    release.open()
+    await off
+  })
+
+  describe('a lifetime named before the first report', () => {
+    const receipt = { at: START + 4 * MIN, responseAt: START, model: 'claude-fable-5-1', build: '1.2.3@test-build', ttlMs: 5 * MIN }
+    const saved = () => new Map<string, unknown>([['warm:S1', receipt], ['deadline:S1', START + 3 * HOUR], ['every:S1', 4 * MIN]])
+    const resumed = { source: 'resume' as const, session_id: 'S1', seconds_since_last_response: 5 * 60, context_tokens: 200500, prompt_cache_likely_expired: false }
+
+    test('a resume Claude Code calls expired inside the hour reads cold', ON, async ($, on) => {
+      mock.clock(on, { now: START })
+      world(on, [])
+      await $.session.start({ ...session, surface: 'desktop' })
+      const row = await mount($)
+      await $.classic.SessionStart({ ...resumed, seconds_since_last_response: 10 * 60, context_tokens: 30000, prompt_cache_likely_expired: true })
+      expect(await row()).toBe(COLD)
+    })
+
+    test('a slow read of the ping receipt does not keep cold off the row', ON, async ($, on) => {
+      mock.clock(on, { now: START })
+      const entered = latch(), release = latch()
+      world(on, [], { store: new Map(), storeGate: async (op, key) => {
+        if (op !== 'get' || key !== 'warm:S1') return
+        entered.open()
+        await release.wait
+      } })
+      await $.session.start({ ...session, surface: 'desktop' })
+      const row = await mount($)
+      const resuming = $.classic.SessionStart({ ...resumed, seconds_since_last_response: 10 * 60, context_tokens: 30000, prompt_cache_likely_expired: true })
+      await entered.wait
+      expect(await row()).toBe(COLD)
+      release.open()
+      await resuming
+    })
+
+    test('a restored five-minute ping receipt counts its five minutes', ON, async ($, on) => {
+      const clock = mock.clock(on, { now: START + 5 * MIN })
+      world(on, [], { store: saved() })
+      await $.session.start({ ...session, surface: 'desktop' })
+      await $.classic.SessionStart(resumed)
+      const row = await mount($)
+      await $.command.run(run('keepwarm', 'off'))
+      expect(await row()).toBe(WARM)
+      await clock.advance(4 * MIN - 1)
+      expect(await row()).toBe(WARM)
+      await clock.advance(1)
+      expect(await row()).toBe(COLD)
+    })
+
+    test('a restored ping the guard throws away after a model switch takes warm off the row at once', ON, async ($, on) => {
+      const clock = mock.clock(on, { now: START + 5 * MIN })
+      let model = receipt.model
+      const w = world(on, [], { store: saved(), model: () => model })
+      await $.session.start({ ...session, surface: 'desktop' })
+      await $.classic.SessionStart(resumed)
+      const row = await mount($)
+      await $.command.run(run('keepwarm', 'off'))
+      expect(await row()).toBe(WARM)
+      model = 'claude-opus-5-5'
+      expect((await $.prompt.submit(prompt('continue'))).drop).toMatch(/went cold/)
+      expect(await row()).toBe(COLD)
+      // Nothing is left to go off at the lapse the ping had set.
+      const drawn = w.drawn.renders
+      await clock.advance(HOUR)
+      expect(w.drawn.renders).toBe(drawn)
+    })
+  })
+
+  describe('the redraw at the lapse is cancelled, and sends nothing', () => {
+    // Warm at START, so the lapse is due an hour later; what happens in between must leave nothing to go off then.
+    const lapsing = async ($: Engine, on: On, opts: Parameters<typeof world>[2] = {}) => {
+      const clock = mock.clock(on, { now: START })
+      const w = world(on, [], { promptCache: expiring('1h', START + HOUR), ...opts })
+      await $.session.start({ ...session, surface: 'desktop' })
+      await $.turn.complete(turn())
+      const row = await mount($)
+      expect(await row()).toBe(WARM)
+      await clock.advance(10 * MIN)
+      const quiet = async () => {
+        const drawn = w.drawn.renders
+        await clock.advance(2 * HOUR)
+        expect(w.drawn.renders).toBe(drawn)
+        expect(w.forks.length).toBe(0)
+      }
+      return { clock, w, row, quiet }
+    }
+
+    test('left alone, it redraws once at the lapse', ON, async ($, on) => {
+      const { clock, w, row } = await lapsing($, on)
+      const drawn = w.drawn.renders
+      await clock.advance(3 * HOUR)
+      expect(w.drawn.renders).toBe(drawn + 1)
+      expect(await row()).toBe(COLD)
+      expect(w.forks.length).toBe(0)
+    })
+
+    test('by /clear', ON, async ($, on) => {
+      let sid = 'S1'
+      const { row, quiet } = await lapsing($, on, { sid: () => sid })
+      await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      expect(await row()).toBe(BARE)
+      sid = 'S2'
+      await $.classic.SessionStart({ source: 'clear', session_id: 'S2' })
+      expect(await row()).toBe(BARE)
+      await quiet()
+    })
+
+    test('by a move to another conversation, before that one is seated too', ON, async ($, on) => {
+      let sid = 'S1'
+      const { row, quiet } = await lapsing($, on, { sid: () => sid })
+      await $.session.end({ reason: 'resume', sessionId: 'S1', resume: { id: 'S1' } })
+      expect(await row()).toBe(BARE)
+      await quiet()
+      sid = 'S2'
+      await $.classic.SessionStart({ source: 'resume', session_id: 'S2', seconds_since_last_response: 60, context_tokens: 60000 })
+      // The next conversation's own first report has not come yet.
+      expect(await row()).toBe(BARE)
+      await quiet()
+    })
+
+    test('by a compaction between turns', ON, async ($, on) => {
+      const { row, quiet } = await lapsing($, on)
+      await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'summary', toolUses: [] }] })
+      expect(await row()).toBe(BARE)
+      await quiet()
+    })
+
+    test('by a compaction seen only in a shorter transcript, until its response comes', ON, async ($, on) => {
+      let release = () => {}
+      let held: Promise<void> | null = null
+      const { clock, w, row } = await lapsing($, on, { steps: [usage(), usage()], stepGate: async () => { if (held) await held } })
+      await step($, 40)
+      expect(await row()).toBe(WARM)
+      held = new Promise(resolve => { release = resolve })
+      const running = step($, 3)
+      await clock.advance(1)
+      expect(await row()).toBe(BARE)
+      const drawn = w.drawn.renders
+      await clock.advance(2 * HOUR)
+      expect(w.drawn.renders).toBe(drawn)
+      release()
+      await running
+      expect(w.forks.length).toBe(0)
+    })
+
+    test('by a /clear while the row is being drawn', ON, async ($, on) => {
+      let hold = false
+      let release = () => {}
+      let reached = () => {}
+      const holding = new Promise<void>(resolve => { reached = resolve })
+      const held = new Promise<void>(resolve => { release = resolve })
+      const timers: number[] = []
+      on('clock.now', async () => { if (hold) { hold = false; reached(); await held } return { value: START } })
+      on('clock.after', ($, e) => { timers.push(e.ms); return new Promise<{ value: void }>(() => {}) })
+      on('clock.every', () => new Promise<{ value: void }>(() => {}))
+      world(on, [], { promptCache: expiring('1h', START + HOUR) })
+      await $.session.start({ ...session, surface: 'desktop' })
+      await $.turn.complete(turn())
+      hold = true
+      const mounting = mount($)
+      await holding
+      await $.session.end({ reason: 'clear', sessionId: 'S1', resume: { id: 'S1' } })
+      release()
+      expect(await (await mounting)()).toBe(BARE)
+      expect(timers).toEqual([])
+    })
+  })
+
+  test('the price of a cold session opened again keeps its place, and a main request brings the plain row', ON, async ($, on) => {
+    mock.clock(on, { now: START + 2 * HOUR })
+    world(on, [], { steps: [usage()] })
+    await $.session.start({ ...session, surface: 'desktop' })
+    const row = await mount($)
+    await $.classic.SessionStart({ source: 'resume', session_id: 'S1', seconds_since_last_response: 2 * 60 * 60, context_tokens: 200500, prompt_cache_likely_expired: true })
+    expect(await row()).toMatch(/^cache-tax · cold · the next message re-writes 201k tokens/)
+    await step($)
+    expect(await row()).toBe(BARE)
+  })
+
+  for (const [name, options, surface] of [['Display status', { rowWhenOff: 'on', display: 'status' }, 'desktop'], ['a session with no row', { rowWhenOff: 'on' }, null]] as const) {
+    test(`${name}: the option adds nothing to the status entry while keepwarm is off`, { options }, async ($, on) => {
+      const clock = mock.clock(on, { now: START })
+      const w = world(on, [], { promptCache: expiring('1h', START + HOUR) })
+      await $.session.start({ ...session, surface })
+      await $.turn.complete(turn())
+      await clock.advance(2 * HOUR)
+      expect(w.status.every(text => text === undefined)).toBe(true)
+    })
+  }
 })
